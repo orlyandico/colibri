@@ -137,7 +137,7 @@ are still checked for engine ownership regardless of prefix.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `COLI_METAL` | off; qwen36: on in a `METAL=1` build | Enable the Apple-Silicon Metal GPU backend. Requires a `make METAL=1` build. In a `make qwen36 METAL=1` build the Metal graph ([qwen36-metal.md](qwen36-metal.md)) runs unless `COLI_METAL` is set to `0` (any value `atoi` reads as 0). |
+| `COLI_METAL` | off; qwen36: on in a `METAL=1` build | Enable the Apple-Silicon Metal GPU backend. Requires a `make METAL=1` build. In a `make qwen36 METAL=1` build the Metal graph ([qwen36-metal.md](qwen36-metal.md)) runs unless `COLI_METAL` is set to `0` (any value `atoi` reads as 0). `coli chat`/`run`/`serve`/`tune --gpu none` sets `COLI_METAL=0` for the engine and for the plan, as it sets `COLI_CUDA=0` and `COLI_VULKAN=0`. |
 | `COLI_METAL_GEMM_MIN` | `16` | Minimum matmul rows to dispatch a GEMM to the GPU (below this, stays on CPU). |
 | `COLI_METAL_SPIN` | off | Keep a GPU keep-alive spinner running (reduces dispatch latency; costs power). |
 | `COLI_METAL_PREFILL` | `0` (off) | `=1` runs S>4 (prefill) attention on the GPU. Off by default because the CPU path is bit-exact; this one is an opt-in speed/exactness trade. |
