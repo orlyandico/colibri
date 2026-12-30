@@ -824,20 +824,75 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
     m->t_disk += now_s() - t0;
 }
 
-/* The calibrated hottest experts (the config's expert_preload_order, antirez's DwarfStar GGUF) into
- * the caches before the first request, in its order, up to each layer's slots: the first tokens
- * find them there instead of reading them one routing step at a time. ERGO_PRELOAD=0: cold. */
+/* Every routed (layer, expert) hottest first, the order the card's residents and the RAM preload take:
+ * from the routing history (.coli_usage) when there is one, each layer's counts smoothed as
+ * 0.9 * c / sum + 0.1 / E and all layers sorted together (a layer's experts are one size, so this is the
+ * share per byte), ties by the GGUF's calibrated order then the index; else (or ERGO_PLACE=gguf) the
+ * GGUF's calibrated order, then the index. The history's ranking beat the calibration's on the
+ * workload it came from: Spearman +0.05 between the imatrix's and the real routing on Ergo. */
+static int *g_order, g_norder;
+static const char *g_order_src = "index";
+static const float *g_ord_score; static const int *g_ord_rank;
+static int ergo_order_cmp(const void *a, const void *b) {
+    const int x = *(const int *)a, y = *(const int *)b;
+    if (g_ord_score[x] != g_ord_score[y]) return g_ord_score[x] > g_ord_score[y] ? -1 : 1;
+    return g_ord_rank[x] - g_ord_rank[y];
+}
+static void ergo_order_init(Model *m) {
+    Cfg *c = &m->c;
+    const int E = c->n_experts, L = c->n_layers, NK = L * E;
+    int *rank = xmalloc((size_t)NK * sizeof(int), "expert rank");
+    float *score = xcalloc((size_t)NK, sizeof(float), "expert score");
+    for (int k = 0; k < NK; k++) rank[k] = c->npreload + k;
+    for (int i = c->npreload - 1; i >= 0; i--) rank[c->preload[i]] = i;
+    const char *pl = getenv("ERGO_PLACE");
+    uint64_t total = 0;
+    if (!(pl && !strcmp(pl, "gguf")))
+        for (int li = 0; li < L; li++) {
+            const uint32_t *rc = c->moe[li] ? rt_counts(li) : NULL;
+            if (rc) for (int e = 0; e < E; e++) total += rc[e];
+        }
+    g_order = xmalloc((size_t)NK * sizeof(int), "expert order");
+    g_norder = 0;
+    for (int li = 0; li < L; li++) {
+        if (!c->moe[li]) continue;
+        const uint32_t *rc = total ? rt_counts(li) : NULL;
+        uint64_t sum = 0;
+        if (rc) for (int e = 0; e < E; e++) sum += rc[e];
+        for (int e = 0; e < E; e++) {
+            const int k = li * E + e;
+            score[k] = sum ? (float)(0.9 * (double)rc[e] / (double)sum + 0.1 / E) : 0.0f;
+            g_order[g_norder++] = k;
+        }
+    }
+    g_ord_score = score; g_ord_rank = rank;
+    qsort(g_order, (size_t)g_norder, sizeof(int), ergo_order_cmp);
+    g_ord_score = NULL; g_ord_rank = NULL;
+    free(score); free(rank);
+    g_order_src = total ? "the routing history" : c->npreload ? "the GGUF's calibrated order" : "index";
+    fprintf(stderr, "[ergo] expert order: %s (%llu routings; ERGO_PLACE=gguf: the GGUF's order)\n", g_order_src,
+            (unsigned long long)total);
+}
+
+static int expert_on_card(int li, int e, int E);
+/* The hottest experts (ergo_order_init's order) into the caches before the first request, up to each
+ * layer's slots: the first tokens find them there instead of reading them one routing step at a time.
+ * The cards fill first, and an expert on a card takes no RAM slot (ERGO_RAM_SKIP_RESIDENTS=0: it does),
+ * so RAM holds that many more of the others. ERGO_PRELOAD=0: cold. */
 static void experts_preload(Model *m) {
     Cfg *c = &m->c;
-    if (!c->npreload || env_int("ERGO_PRELOAD", 1) == 0) return;
+    if (!g_norder || env_int("ERGO_PRELOAD", 1) == 0) return;
+    if (!c->npreload && !strcmp(g_order_src, "index")) return;   /* nothing known: the routing fills them */
+    const int skip = env_int("ERGO_RAM_SKIP_RESIDENTS", 1);
     const double t0 = now_s();
     typedef struct { int li; Slot *s; } Pre;
-    Pre *todo = xmalloc((size_t)c->npreload * sizeof(Pre), "expert preload");
-    int n = 0;
-    for (int i = 0; i < c->npreload; i++) {
-        const int li = c->preload[i] / c->n_experts, e = c->preload[i] % c->n_experts;
+    Pre *todo = xmalloc((size_t)g_norder * sizeof(Pre), "expert preload");
+    int n = 0, oncard = 0;
+    for (int i = 0; i < g_norder; i++) {
+        const int li = g_order[i] / c->n_experts, e = g_order[i] % c->n_experts;
         LCache *lc = &m->cache[li];
         if (li >= c->n_layers || !c->moe[li] || !lc->s || lc->n >= lc->cap || lc->by_expert[e] >= 0) continue;
+        if (skip && expert_on_card(li, e, c->n_experts)) { oncard++; continue; }
         Slot *s = &lc->s[lc->n];
         s->eid = e; s->used = 0; lc->by_expert[e] = lc->n++;
         todo[n].li = li; todo[n].s = s; n++;
@@ -848,8 +903,9 @@ static void experts_preload(Model *m) {
     m->bytes_read += (uint64_t)n * (uint64_t)m->e_bytes;
     free(todo);
     const double dt = now_s() - t0;
-    fprintf(stderr, "[ergo] preloaded %d experts of the GGUF's calibrated order (%d listed) in %.1f s, %.1f GB/s "
-                    "(ERGO_PRELOAD=0: cold)\n", n, c->npreload, dt, dt > 0 ? (double)n * (double)m->e_bytes / dt / 1e9 : 0.0);
+    fprintf(stderr, "[ergo] preloaded %d experts into RAM by %s in %.1f s, %.1f GB/s, %d on a card left out "
+                    "(ERGO_PRELOAD=0: cold)\n", n, g_order_src, dt, dt > 0 ? (double)n * (double)m->e_bytes / dt / 1e9 : 0.0,
+            oncard);
 }
 
 /* Read ahead (ERGO_PREFETCH, on): during a decode step, once a layer's attention is done, the
@@ -1141,19 +1197,23 @@ static void gt_init(Model *m) {
     /* the slots filled with the GGUF's calibrated order (then the first experts), hottest first */
     const double t0 = now_s();
     Slot tmp = {0};
-    int n = 0, next = 0, ring = env_int("ERGO_CUDA_STREAM_SLOTS", 16);
+    int n = 0, ring = env_int("ERGO_CUDA_STREAM_SLOTS", 16);
     if (ring < 1) ring = 1;
+    /* the order's first `want` experts, each to the card with the larger part of its room still free:
+     * card 0 (the dense part's) and card 1 then take hot and cold alike */
+    int *pick[2] = {NULL, NULL}, npick[2] = {0, 0}, cur[2] = {0, 0};
+    for (int dv = 0; dv < g_gt.ndev; dv++) pick[dv] = xmalloc((size_t)(wantd[dv] > 0 ? wantd[dv] : 1) * sizeof(int), "card picks");
+    for (int i = 0; i < g_norder && npick[0] + npick[1] < want; i++) {
+        int dv = -1; double room = -1;
+        for (int d = 0; d < g_gt.ndev; d++)
+            if (npick[d] < wantd[d] && (double)(wantd[d] - npick[d]) / wantd[d] >= room) { room = (double)(wantd[d] - npick[d]) / wantd[d]; dv = d; }
+        if (dv < 0) break;
+        pick[dv][npick[dv]++] = g_order[i];
+    }
     for (int dv = 0; dv < g_gt.ndev; dv++) {
     const int start = n;
-    while (n - start < wantd[dv]) {
-        int key = -1;
-        if (next < c->npreload) key = c->preload[next++];
-        else {
-            static int scan = 0;
-            while (scan < c->n_layers * c->n_experts && (!c->moe[scan / c->n_experts] || g_gt.map[scan] >= 0)) scan++;
-            if (scan >= c->n_layers * c->n_experts) break;
-            key = scan++;
-        }
+    while (n - start < wantd[dv] && cur[dv] < npick[dv]) {
+        const int key = pick[dv][cur[dv]++];
         if (g_gt.map[key] >= 0) continue;
         const int li = key / c->n_experts, e = key % c->n_experts;
         const int si = m->cache[li].by_expert ? m->cache[li].by_expert[e] : -1;
@@ -1176,6 +1236,7 @@ static void gt_init(Model *m) {
     }
     g_gt.nres_d[dv] = n - start - rd; g_gt.nring_d[dv] = rd;
     }
+    free(pick[0]); free(pick[1]);
     compat_aligned_free(tmp.buf);
     g_gt.n = n;
     g_gt.nfix = g_gt.nres_d[0] + g_gt.nres_d[1];
@@ -1188,9 +1249,9 @@ static void gt_init(Model *m) {
                         "%.2f GB free on it\n",
                 g_gt.dev[dv], g_gt.nres_d[dv], (g_gt.nres_d[dv] + g_gt.nring_d[dv]) * (double)eb / 1e9, g_gt.nring_d[dv], fb / 1e9);
     }
-    fprintf(stderr, "[ergo] CUDA expert tier: %d experts on %d card%s in %.1f s, the GGUF's calibrated order first, "
+    fprintf(stderr, "[ergo] CUDA expert tier: %d experts on %d card%s in %.1f s, hottest first by %s, "
                     "the others streamed beside the CPU's (%d threads then) (ERGO_GPU_EXPERTS=0: off)\n",
-            g_gt.nfix, g_gt.ndev, g_gt.ndev > 1 ? "s" : "", now_s() - t0, g_gt.cpu_threads);
+            g_gt.nfix, g_gt.ndev, g_gt.ndev > 1 ? "s" : "", now_s() - t0, g_order_src, g_gt.cpu_threads);
 }
 #endif
 
@@ -1210,9 +1271,11 @@ static int ecc_init(Model *m);   /* ergo_cuchain.h */
 #ifdef COLI_VULKAN
 static int evc_init(Model *m);   /* ergo_vkchain.h */
 #endif
+static void ergo_telemetry_init(const char *snap, const Cfg *c);
 static void model_load(Model *m, const char *dir, int cap) {
     Cfg *c = &m->c;
     load_cfg(c, dir);
+    ergo_telemetry_init(dir, c);   /* the routing history before the tiers fill from it */
     st_init_multi(&m->S, dir, getenv("ERGO_DIRS"));
     g_dense_bits = env_int("ERGO_DENSE_BITS", 8);
     m->direct = env_int("ERGO_DIRECT", 1);
@@ -1325,13 +1388,14 @@ static void model_load(Model *m, const char *dir, int cap) {
             fprintf(stderr, "[ergo] cache %d/layer from %.1f GB of free RAM (the KV cache %.1f GB and 6 GB aside; ERGO_CAP sets it)\n",
                     cap < c->topk ? c->topk : cap, compat_mem_available_gb(), kv / 1e9);
         }
-        cache_init(m, cap); experts_preload(m);
+        cache_init(m, cap); ergo_order_init(m);
 #ifdef COLI_CUDA
         gt_init(m);
 #endif
 #ifdef COLI_VULKAN
         vt_init(m);
 #endif
+        experts_preload(m);   /* after the cards: RAM skips what they hold */
     }
     kv_alloc(m, ctx);
     m->ehit = xmalloc((size_t)c->n_layers * sizeof(uint8_t *), "hits");
@@ -2801,6 +2865,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
             snprintf(what, sizeof(what), "request %llu (%d prompt, %d out, %.1fs)", ++nreq, rq.n_prompt, emitted, wall);
             ergo_where_report(m, what, &rq.tier0);
         }
+        if (g_ergo_usage[0]) rt_save(g_ergo_usage, 1);   /* each request's routing kept, should the server die */
         /* the conversation as the turn left it, for its next turn after another took the slot */
         if (command.logprobs == 0) {
             const char *mn = getenv("COLI_PARK_MIN");
@@ -2861,7 +2926,6 @@ int main(int argc, char **argv) {
     model_load(m, dir, cap);   /* cap <= 0: sized from the RAM the dense part leaves (model_load) */
     Cfg *c = &m->c;
     rope_init(c);
-    ergo_telemetry_init(dir, c);
     int glob = 0, shown_cap = 0;
     for (int i = 0; i < c->n_layers; i++) { glob += c->global[i]; if (c->moe[i] && !shown_cap) shown_cap = m->cache[i].cap; }
     fprintf(stderr, "[ergo] %d layers (%d sliding window %d, %d global), %d experts top-%d, cache %d/layer, "
