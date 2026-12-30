@@ -108,6 +108,24 @@ static const char *const g_pf_names[PF_N] = {"embedding", "norms", "qkv", "q/k n
     "residual gates", "router", "routing", "read-ahead", "routed experts", "shared expert", "combine", "head"};
 static int g_prof = -1, g_prof_on;
 static double g_pt[PF_N], g_pt_fw; static unsigned long long g_pc[PF_N], g_pc_fw;
+/* inside the routed experts (one-row forwards): their own sum, apart from g_pt's */
+enum { PX_ENSURE, PX_GATHER, PX_SPLIT, PX_CPU, PX_WAIT, PX_CARD, PX_PROMOTE, PX_NORM, PX_N };
+static const char *const g_px_names[PX_N] = {"RAM lookup + disk", "inputs", "split", "CPU's experts", "wait for the cards",
+    "cards' experts (overlaps)", "promote + write-back", "expert norms"};
+static double g_px[PX_N];
+/* the profile so far, then zeroed: at a CLI run's end, after each served request */
+static void ergo_prof_report(void) {
+    if (g_prof <= 0 || !g_pc_fw) return;
+    double sum = 0;
+    fprintf(stderr, "[ergo] profile of %llu one-row forwards, ms a forward:", g_pc_fw);
+    for (int k = 0; k < PF_N; k++) { sum += g_pt[k]; fprintf(stderr, " %s %.2f (%llu)", g_pf_names[k], g_pt[k] * 1e3 / g_pc_fw, g_pc[k] / g_pc_fw); }
+    fprintf(stderr, "; unaccounted %.2f; forward %.2f\n", (g_pt_fw - sum) * 1e3 / g_pc_fw, g_pt_fw * 1e3 / g_pc_fw);
+    fprintf(stderr, "[ergo] profile, inside the routed experts, ms a forward:");
+    for (int k = 0; k < PX_N; k++) fprintf(stderr, " %s %.2f", g_px_names[k], g_px[k] * 1e3 / g_pc_fw);
+    fprintf(stderr, "\n");
+    memset(g_pt, 0, sizeof g_pt); memset(g_pc, 0, sizeof g_pc); memset(g_px, 0, sizeof g_px);
+    g_pt_fw = 0; g_pc_fw = 0;
+}
 #define PROF0 double _pt0 = g_prof_on ? now_s() : 0
 #define PROF(k) do { if (g_prof_on) { double _t = now_s(); g_pt[k] += _t - _pt0; g_pc[k]++; _pt0 = _t; } } while (0)
 static inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -1868,6 +1886,7 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
     const double tw = (now_s() - t0) * 1e3 - tc;
     const double gms = w[0].ms > w[1].ms ? w[0].ms : w[1].ms;
     g_gt.gpu_ms += gms; g_gt.cpu_ms += tc; g_gt.wait_ms += tw > 0 ? tw : 0;
+    if (g_prof_on) { g_px[PX_CPU] += tc / 1e3; g_px[PX_WAIT] += (tw > 0 ? tw : 0) / 1e3; g_px[PX_CARD] += gms / 1e3; }
     /* the share: more to the cards when they waited for the CPU, less when the CPU waited for them */
     if (nj[0] + nj[1] > nr && nc > 0) {
         float *sh = &g_gt.share[phase];
@@ -1891,7 +1910,11 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
             fj[nf++] = j;
         }
     if (nf) cpu_experts(m, li, slots, fj, nf, first, xg, u, d, 0);
-    if (g_gt.heat) gt_promote(m, li, E, ids, all, nr, first, gslot, jobs, nj, failed);
+    if (g_gt.heat) {
+        const double tq = g_prof_on ? now_s() : 0;
+        gt_promote(m, li, E, ids, all, nr, first, gslot, jobs, nj, failed);
+        if (g_prof_on) g_px[PX_PROMOTE] += now_s() - tq;
+    }
 }
 #endif
 
@@ -1975,7 +1998,11 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
     Slot *slots[4096 + 256];
     for (int b = 0; b < nu || (b == 0 && nres); b += cap) {
         const int nb = nu - b < cap ? nu - b : cap, nr = b == 0 ? nres : 0;   /* the residents with the first group */
-        if (nb > 0) experts_ensure(m, li, uni + b, nb, slots + nr);
+        {
+            const double ta = g_prof_on ? now_s() : 0;
+            if (nb > 0) experts_ensure(m, li, uni + b, nb, slots + nr);
+            if (g_prof_on) g_px[PX_ENSURE] += now_s() - ta;
+        }
         /* the next layer's guesses start reading once this layer's own reads are done: issued before them,
          * they took the disk from the reads the layer waits for (11 -> 7 GB/s, no gain at 71% of them used) */
         if (b == 0 && (g_pf_h || g_pf_lg)) {
@@ -1994,6 +2021,8 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
         first[nr + nb] = total;
         for (int i = 0; i < total; i++)
             memcpy(xg + (size_t)i * H, xn + (size_t)(pair[i] / K) * H, (size_t)H * sizeof(float));
+        const double tg = now_s();
+        if (g_prof_on) g_px[PX_GATHER] += tg - t0;
 #if defined(COLI_CUDA) || defined(COLI_VULKAN)
         int ids[4096 + 256];
         for (int j = 0; j < nr + nb; j++) ids[j] = j < nr ? res[j] : uni[b + j - nr];
@@ -2010,6 +2039,8 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
             for (int j = 0; j < nb; j++) ergo_where_add(n > 16, EW_CPU, first[j + 1] - first[j]);
             cpu_experts(m, li, slots, NULL, nb, first, xg, u, d, 0);
         }
+        const double tsp = now_s();
+        if (g_prof_on) g_px[PX_SPLIT] += tsp - tg;
         /* each pair's output through its expert's RMSNorm, into its (row, choice) place */
         #pragma omp parallel for schedule(static)
         for (int i = 0; i < total; i++) {
@@ -2017,6 +2048,7 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
             rmsnorm(y + (size_t)pair[i] * H, d + (size_t)i * H, l->enorm + (size_t)e * H, H, c->eps);
         }
         m->t_expert += now_s() - t0;
+        if (g_prof_on) g_px[PX_NORM] += now_s() - tsp;
     }
     free(first); free(xg); free(u); free(d); free(pair); free(uni); free(res);
 }
@@ -2961,6 +2993,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
             char what[64];
             snprintf(what, sizeof(what), "request %llu (%d prompt, %d out, %.1fs)", ++nreq, rq.n_prompt, emitted, wall);
             ergo_where_report(m, what, &rq.tier0);
+            ergo_prof_report();
         }
         if (g_ergo_usage[0]) rt_save(g_ergo_usage, 1);   /* each request's routing kept, should the server die */
         /* the conversation as the turn left it, for its next turn after another took the slot */
@@ -3113,12 +3146,7 @@ int main(int argc, char **argv) {
                         "(%.0f%%), %llu waited for (%.2fs)\n",
                 (unsigned long long)m->pf_issued, (unsigned long long)m->pf_used,
                 100.0 * (double)m->pf_used / (double)m->pf_issued, (unsigned long long)m->pf_waits, m->t_pf_wait);
-    if (g_prof > 0 && g_pc_fw) {
-        double sum = 0;
-        fprintf(stderr, "[ergo] profile of %llu one-row forwards, ms a forward:", g_pc_fw);
-        for (int k = 0; k < PF_N; k++) { sum += g_pt[k]; fprintf(stderr, " %s %.2f (%llu)", g_pf_names[k], g_pt[k] * 1e3 / g_pc_fw, g_pc[k] / g_pc_fw); }
-        fprintf(stderr, "; unaccounted %.2f; forward %.2f\n", (g_pt_fw - sum) * 1e3 / g_pc_fw, g_pt_fw * 1e3 / g_pc_fw);
-    }
+    ergo_prof_report();
 #ifdef COLI_CUDA
     if (g_gt.n)
         fprintf(stderr, "[ergo] CUDA expert tier: %d slots, %llu resident hits, %llu streamed (%.1f GB over the bus), "
