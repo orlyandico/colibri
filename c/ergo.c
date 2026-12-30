@@ -2113,13 +2113,23 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
         }
         double t0 = now_s();
         int total = 0;
-        for (int j = 0; j < nr + nb; j++) {
-            const int e = j < nr ? res[j] : uni[b + j - nr];
-            if (j < nr) slots[j] = NULL;
-            first[j] = total;
-            for (int i = 0; i < n * K; i++) if (sel[i] == e) pair[total++] = i;
+        {   /* each expert's routings, ascending, by one counting pass (was one scan of all n * K an expert) */
+            int gof[4096];
+            for (int e = 0; e < E; e++) gof[e] = -1;
+            for (int j = 0; j < nr + nb; j++) {
+                const int e = j < nr ? res[j] : uni[b + j - nr];
+                if (j < nr) slots[j] = NULL;
+                gof[e] = j; first[j] = 0;
+            }
+            first[nr + nb] = 0;
+            for (int i = 0; i < n * K; i++) { const int j = gof[sel[i]]; if (j >= 0) first[j + 1]++; }
+            for (int j = 0; j < nr + nb; j++) first[j + 1] += first[j];
+            total = first[nr + nb];
+            int fill[4096 + 256];
+            for (int j = 0; j <= nr + nb; j++) fill[j] = first[j];
+            for (int i = 0; i < n * K; i++) { const int j = gof[sel[i]]; if (j >= 0) pair[fill[j]++] = i; }
         }
-        first[nr + nb] = total;
+        #pragma omp parallel for schedule(static) if (total > 64)
         for (int i = 0; i < total; i++)
             memcpy(xg + (size_t)i * H, xn + (size_t)(pair[i] / K) * H, (size_t)H * sizeof(float));
         const double tg = now_s();
