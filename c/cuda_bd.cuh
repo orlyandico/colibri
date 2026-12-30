@@ -1025,6 +1025,8 @@ __device__ __forceinline__ bool bd_dec16(int t, const bd_u32 *__restrict__ W, bd
 #define BD_PRAGMA(x) BD_PRAGMA_(x)
 #define BD_STEP_UNROLL BD_PRAGMA(unroll COLI_BD_UNROLL)
 #define BD_GEMV_NR 4
+/* a prompt's rows where no tiles take them (bd_gemv_i8_launch): 16 rows a block, x in global memory */
+#define BD_GEMV_NR_BIG 16
 #define BD_GEMV_BLOCKS 256
 
 /* lanes a row: about six 32-weight steps each (an RTX PRO 4000, Q4_K 10240 x 2560 against
@@ -2159,6 +2161,22 @@ static void bd_gemv_i8_go(dim3 g, size_t sm, size_t smem_max, cudaStream_t st, f
 template <int T>
 static int bd_gemv_i8_launch(float *y, const float *x, const bd_u32 *W, const bd_u32 *tab, int I, int O, int rowWords, int S,
                              size_t smem_max, cudaStream_t st, const bd_u32 *Wu = nullptr) {
+    static int big_on = -1;
+    if (big_on < 0) { const char *e = std::getenv("COLI_CUDA_BD_NR16"); big_on = !(e && *e == '0'); }
+    if (big_on && S > 2 * BD_GEMV_NR && (long long)bd_tab_words(T) * 4 <= (long long)smem_max) {
+        /* a prompt's rows: 16 a block against one decode of each step, x quantized once in global memory */
+        const uint4 *gb = bd_xq_quant(x, S, I, st);
+        if (gb) {
+            const int nb16 = S < BD_GEMV_NR_BIG ? S : BD_GEMV_NR_BIG;
+            const int lpr = bd_lpr(I), rows_b = 256 / lpr;
+            int bx = (O + rows_b - 1) / rows_b;
+            if (bx > BD_GEMV_BLOCKS) bx = BD_GEMV_BLOCKS;
+            dim3 g((unsigned)bx, (unsigned)((S + nb16 - 1) / nb16));
+            bd_gemv_i8_go<T, BD_GEMV_NR_BIG, true, false>(g, (size_t)bd_tab_words(T) * 4, smem_max, st, y, x, W, tab, I, O, rowWords, S,
+                                                        nb16, lpr, gb, Wu);
+            return 1;
+        }
+    }
     int nr = S < BD_GEMV_NR ? S : BD_GEMV_NR;
     while (nr > 1 && bd_gemv_i8_smem(T, I, nr) > smem_max) nr--;
     size_t sm = bd_gemv_i8_smem(T, I, nr);
