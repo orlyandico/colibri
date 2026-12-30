@@ -2569,6 +2569,15 @@ extern "C" int coli_cuda_tensor_upload_g(ColiCudaTensor **tensor,
     return r;
 }
 
+extern "C" int coli_cuda_tensor_read(const ColiCudaTensor *t, void *dst, size_t bytes) {
+    if (!t || !dst || !t->weights || t->fmt < 100) return 0;
+    const size_t rb = bd_file_row_bytes(t->fmt, t->I), pitch = (size_t)t->row_words * 4;
+    if (!rb || bytes < rb * (size_t)t->O) return 0;
+    DeviceContext *c = find_ctx(t->device);
+    if (!select_ctx(c)) return 0;
+    if (pitch == rb) return cuda_ok(cudaMemcpy(dst, t->weights, rb * (size_t)t->O, cudaMemcpyDeviceToHost), "block tensor read");
+    return cuda_ok(cudaMemcpy2D(dst, rb, t->weights, pitch, rb, (size_t)t->O, cudaMemcpyDeviceToHost), "block tensor read");
+}
 extern "C" int coli_cuda_tensor_overwrite(ColiCudaTensor *t, const void *weights, const float *scales) {
     /* a block-format tensor: its own buffer or an arena's slot (coli_cuda_tensor_upload_at) */
     if (t && weights && t->weights && t->fmt >= 100) { DeviceContext *c = find_ctx(t->device); return select_ctx(c) && bd_rows_copy(t, weights, 0); }

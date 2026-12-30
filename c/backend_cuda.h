@@ -173,6 +173,8 @@ COLI_CUDA_DLLEXPORT int  coli_cuda_dn_step(ColiCudaDn *d, ColiCudaTensor *proj, 
  * async expert groups. Optional in the DLL loader: 0 from a backend that
  * predates it (or on any failure), and the caller frees and uploads as before. */
 COLI_CUDA_DLLEXPORT int coli_cuda_tensor_overwrite(ColiCudaTensor *tensor, const void *weights, const float *scales);
+/* a block-format tensor's bytes (fmt >= 100) back to dst, the file's rows without the device's pitch: 1 on success */
+COLI_CUDA_DLLEXPORT int coli_cuda_tensor_read(const ColiCudaTensor *tensor, void *dst, size_t bytes);
 /* Host memory the device copies from at the bus's full rate (the qwen36 tier's RAM cache,
  * staged for a prompt chunk's experts): coli_cuda_host_register page-locks bytes at p
  * (portable to every context), 0 on failure (the memory stays as it was);
