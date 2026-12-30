@@ -1546,6 +1546,16 @@ static void mlp_relu2(const DW *up, const DW *down, const float *xn, int n, floa
 /* The experts which[0..nw) of a group (all nw of them when which is NULL) on the CPU: slots[j]
  * holds expert j's bytes, its pairs are first[j] .. first[j + 1] of xg, u and d; up, relu^2 into
  * u, down into d, in two parallel passes split in row blocks. */
+/* Where the routed experts ran, [phase][place]: phase 0 decode (a step or a draft's verify, up to 16 rows),
+ * 1 a prompt block; place a card's residents (EW_CARD0, EW_CARD1), streamed to a card (EW_STREAM), or the
+ * CPU (EW_CPU). ex counts a group's distinct experts (the bytes moved or read), pr its (row, choice)
+ * routings (the VRAM hit rate). Read per request in serve mode (ergo_where_report) and at the run's end. */
+enum { EW_CARD0, EW_CARD1, EW_STREAM, EW_CPU, EW_N };
+typedef struct { uint64_t ex[2][EW_N], pr[2][EW_N]; } ErgoWhere;
+static ErgoWhere g_where;
+static inline void ergo_where_add(int phase, int place, int pairs) {
+    g_where.ex[phase][place]++; g_where.pr[phase][place] += (uint64_t)pairs;
+}
 static void cpu_experts(Model *m, int li, Slot *const *slots, const int *which, int nw, const int *first,
                         const float *xg, float *u, float *d, int nt) {
     if (nt < 1) nt = omp_get_max_threads();
@@ -1637,6 +1647,7 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
         g->used = stamp;
         const int dv = nd > 1 && g->dev == g_gt.dev[1];
         jobs[dv][nj[dv]++] = j;
+        ergo_where_add(phase, EW_CARD0 + dv, first[j + 1] - first[j]);
     }
     int ns = (int)(g_gt.share[phase] * (float)nb + 0.5f);
     /* each card's ring slots, least recently used first: a card's thread takes its jobs one after another,
@@ -1676,9 +1687,11 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
             if (g->key >= 0) g_gt.map[g->key] = -1;
             g->key = li * E + ids[j]; g->used = stamp; g_gt.map[g->key] = best;
             gslot[j] = best; jobs[dv][nj[dv]++] = j;
+            ergo_where_add(phase, EW_STREAM, first[j + 1] - first[j]);
             continue;
         }
         cpu[nc++] = j;
+        ergo_where_add(phase, EW_CPU, first[j + 1] - first[j]);
     }
     memset(failed, 0, sizeof(int) * (size_t)all);
     GWork w[2] = {{m, jobs[0], nj[0], slots, gslot, first, xg, u, d, failed, 0},
@@ -1724,6 +1737,50 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
 #endif
 
 #include "ergo_vktier.h"   /* the routed experts on a Vulkan device */
+
+/* The expert tier's counters at a moment, for a request's (or the run's) share of them */
+typedef struct {
+    ErgoWhere w;
+    uint64_t miss, bytes_read, streamed, stream_bytes, fails;
+    double t_disk, t_expert, gpu_ms, cpu_ms, wait_ms;
+} ErgoTierSnap;
+static void ergo_tier_snap(const Model *m, ErgoTierSnap *t) {
+    memset(t, 0, sizeof(*t));
+    t->w = g_where; t->miss = m->miss; t->bytes_read = m->bytes_read; t->t_disk = m->t_disk; t->t_expert = m->t_expert;
+#ifdef COLI_CUDA
+    t->streamed = g_gt.streamed; t->stream_bytes = g_gt.stream_bytes; t->fails = g_gt.fails;
+    t->gpu_ms = g_gt.gpu_ms; t->cpu_ms = g_gt.cpu_ms; t->wait_ms = g_gt.wait_ms;
+#endif
+}
+/* what happened since `since` (NULL: since the start), one line a phase that ran and one for the
+ * bytes and the time; `what` names the span ("request 3", "run") */
+static void ergo_where_report(const Model *m, const char *what, const ErgoTierSnap *since) {
+    ErgoTierSnap now, zero;
+    ergo_tier_snap(m, &now);
+    if (!since) { memset(&zero, 0, sizeof(zero)); since = &zero; }
+    static const char *const ph[2] = {"decode", "prompt"};
+    for (int f = 0; f < 2; f++) {
+        uint64_t pr[EW_N], ex[EW_N], tp = 0, te = 0;
+        for (int k = 0; k < EW_N; k++) {
+            pr[k] = now.w.pr[f][k] - since->w.pr[f][k]; ex[k] = now.w.ex[f][k] - since->w.ex[f][k];
+            tp += pr[k]; te += ex[k];
+        }
+        if (!tp) continue;
+        const double q = 100.0 / (double)tp;
+        fprintf(stderr, "[ergo] tier %s, %s: %llu routings (%llu expert runs): card0 %.1f%%, card1 %.1f%%, "
+                        "VRAM %.1f%%, streamed %.1f%%, CPU %.1f%% | runs card0 %llu card1 %llu streamed %llu CPU %llu\n",
+                what, ph[f], (unsigned long long)tp, (unsigned long long)te, pr[EW_CARD0] * q, pr[EW_CARD1] * q,
+                (pr[EW_CARD0] + pr[EW_CARD1]) * q, pr[EW_STREAM] * q, pr[EW_CPU] * q,
+                (unsigned long long)ex[EW_CARD0], (unsigned long long)ex[EW_CARD1],
+                (unsigned long long)ex[EW_STREAM], (unsigned long long)ex[EW_CPU]);
+    }
+    fprintf(stderr, "[ergo] tier %s: %.2f GB over the bus (%llu streamed, %llu failed), %llu disk reads (%.2f GB, %.2fs); "
+                    "experts %.2fs, card %.2fs, CPU %.2fs, waited %.2fs for the card\n",
+            what, (now.stream_bytes - since->stream_bytes) / 1e9, (unsigned long long)(now.streamed - since->streamed),
+            (unsigned long long)(now.fails - since->fails), (unsigned long long)(now.miss - since->miss),
+            (now.bytes_read - since->bytes_read) / 1e9, now.t_disk - since->t_disk, now.t_expert - since->t_expert,
+            (now.gpu_ms - since->gpu_ms) / 1e3, (now.cpu_ms - since->cpu_ms) / 1e3, (now.wait_ms - since->wait_ms) / 1e3);
+}
 
 /* The CPU's routed experts: every (row, choice) pair of sel runs its expert, up,
  * relu^2, down, then the expert's own RMSNorm; pair i's output lands in y at row i.
@@ -1788,7 +1845,10 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
         if (g_vt.n) vt_split(m, li, ids, slots, nr, nb, n, first, xg, u, d);
         else
 #endif
-        cpu_experts(m, li, slots, NULL, nb, first, xg, u, d, 0);
+        {
+            for (int j = 0; j < nb; j++) ergo_where_add(n > 16, EW_CPU, first[j + 1] - first[j]);
+            cpu_experts(m, li, slots, NULL, nb, first, xg, u, d, 0);
+        }
         /* each pair's output through its expert's RMSNorm, into its (row, choice) place */
         #pragma omp parallel for schedule(static)
         for (int i = 0; i < total; i++) {
@@ -2403,7 +2463,7 @@ static int serve_budget(int prompt, int requested, int context, int logprobs) {
     return budget < room ? budget : room;
 }
 /* decode0: when the request's decode began, DONE's tok_s being the decode rate */
-typedef struct { double started, decode0, disk0, expert0, attn0; uint64_t hits0, miss0, fw0; int n_prompt, budget; } ErgoReq;
+typedef struct { double started, decode0, disk0, expert0, attn0; uint64_t hits0, miss0, fw0; int n_prompt, budget; ErgoTierSnap tier0; } ErgoReq;
 
 /* a served prompt reads its STOP or CANCEL between two blocks: control 1 CANCEL, 2 STOP */
 static int ergo_prompt_poll(ColiPromptBreak *b) {
@@ -2585,6 +2645,8 @@ static int ergo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int
     double started = now_s();
     double disk0 = m->t_disk, expert0 = m->t_expert, attn0 = m->t_attn;
     uint64_t hits0 = m->hits, miss0 = m->miss, fw0 = m->forwards;
+    ErgoTierSnap tier0;
+    ergo_tier_snap(m, &tier0);
     int n_prompt = tok_encode(tokenizer, (const char *)cmd->payload, (int)cmd->payload_bytes, ids, m->ctx + 1);
     int budget = serve_budget(n_prompt, cmd->max_tokens, m->ctx, cmd->logprobs);
     if (budget < 0) {
@@ -2645,7 +2707,7 @@ static int ergo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int
     }
     if (cmd->pin) pin_save(m, ids, n_prompt, logits);
     rq->started = started; rq->decode0 = now_s(); rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
-    rq->hits0 = hits0; rq->miss0 = miss0; rq->fw0 = fw0; rq->n_prompt = n_prompt; rq->budget = budget;
+    rq->hits0 = hits0; rq->miss0 = miss0; rq->fw0 = fw0; rq->n_prompt = n_prompt; rq->budget = budget; rq->tier0 = tier0;
     return 1;
 }
 
@@ -2733,6 +2795,12 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, rq.n_prompt, emitted,
                    m->t_disk - rq.disk0, 0.0, m->t_expert - rq.expert0, m->t_attn - rq.attn0, 0.0,
                    (unsigned long long)(m->forwards - rq.fw0));
+        {
+            static unsigned long long nreq = 0;
+            char what[64];
+            snprintf(what, sizeof(what), "request %llu (%d prompt, %d out, %.1fs)", ++nreq, rq.n_prompt, emitted, wall);
+            ergo_where_report(m, what, &rq.tier0);
+        }
         /* the conversation as the turn left it, for its next turn after another took the slot */
         if (command.logprobs == 0) {
             const char *mn = getenv("COLI_PARK_MIN");
@@ -2901,5 +2969,6 @@ int main(int argc, char **argv) {
 #ifdef COLI_VULKAN
     vt_report();
 #endif
+    ergo_where_report(m, "run", NULL);
     return 0;
 }
