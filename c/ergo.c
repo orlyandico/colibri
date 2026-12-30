@@ -1156,6 +1156,10 @@ typedef struct {
     int cpu_threads;             /* the CPU's team while the card's thread runs: one fewer (its sync spins) */
     uint64_t clock, res_hits, streamed, stream_bytes, fails;
     double gpu_ms, cpu_ms, wait_ms;
+    float *heat;                 /* [layers * experts]: routings, halved every 256 tokens' worth (ERGO_PROMOTE) */
+    double heat_pairs, heat_period;   /* routings since the last halving; a halving's worth */
+    int promote_max, nheat;      /* promotions a card a group (0: off); heat's length */
+    uint64_t promoted;
 } GTier;
 static GTier g_gt;
 static void gt_init(Model *m) {
@@ -1249,9 +1253,27 @@ static void gt_init(Model *m) {
                         "%.2f GB free on it\n",
                 g_gt.dev[dv], g_gt.nres_d[dv], (g_gt.nres_d[dv] + g_gt.nring_d[dv]) * (double)eb / 1e9, g_gt.nring_d[dv], fb / 1e9);
     }
+    g_gt.promote_max = env_int("ERGO_PROMOTE", 1) ? env_int("ERGO_PROMOTE_MAX", 2) : 0;
+    if (g_gt.promote_max > 0) {
+        int nmoe = 0;
+        for (int li = 0; li < c->n_layers; li++) nmoe += c->moe[li];
+        g_gt.nheat = c->n_layers * c->n_experts;
+        g_gt.heat = xcalloc((size_t)g_gt.nheat, sizeof(float), "expert heat");
+        g_gt.heat_period = 256.0 * c->topk * nmoe;
+        for (int li = 0; li < c->n_layers; li++) {
+            const uint32_t *rc = c->moe[li] ? rt_counts(li) : NULL;
+            uint64_t sum = 0;
+            if (rc) for (int e = 0; e < c->n_experts; e++) sum += rc[e];
+            if (sum) for (int e = 0; e < c->n_experts; e++)
+                g_gt.heat[li * c->n_experts + e] = (float)(512.0 * c->topk * (double)rc[e] / (double)sum);
+        }
+    }
     fprintf(stderr, "[ergo] CUDA expert tier: %d experts on %d card%s in %.1f s, hottest first by %s, "
                     "the others streamed beside the CPU's (%d threads then) (ERGO_GPU_EXPERTS=0: off)\n",
             g_gt.nfix, g_gt.ndev, g_gt.ndev > 1 ? "s" : "", now_s() - t0, g_order_src, g_gt.cpu_threads);
+    if (g_gt.promote_max > 0)
+        fprintf(stderr, "[ergo] CUDA expert tier: a streamed expert hotter than a card's coldest resident takes its place, "
+                        "up to %d a card a layer, no copy of its own (ERGO_PROMOTE=0: off)\n", g_gt.promote_max);
 }
 #endif
 
@@ -1694,6 +1716,43 @@ static void *gt_work(void *arg) {
     w->ms = (now_s() - t0) * 1e3;
     return NULL;
 }
+/* The heat of a group's experts, then on each card its hottest streamed expert (still in its ring
+ * slot: a slot can take a second expert in one group) against the card's coldest resident: past
+ * tier.h's margin the two slots trade roles, up to promote_max a card. */
+static void gt_promote(int li, int E, const int *ids, int all, int nr, const int *first, const int *gslot,
+                       int jobs[2][4096 + 256], const int *nj, const int *failed) {
+    double pairs = 0;
+    for (int j = 0; j < all; j++) { const int r = first[j + 1] - first[j]; g_gt.heat[li * E + ids[j]] += (float)r; pairs += r; }
+    g_gt.heat_pairs += pairs;
+    if (g_gt.heat_pairs >= g_gt.heat_period) {   /* 256 tokens' worth: every heat halves */
+        g_gt.heat_pairs = 0;
+        for (int k = 0; k < g_gt.nheat; k++) g_gt.heat[k] *= 0.5f;
+    }
+    for (int dv = 0; dv < g_gt.ndev; dv++) {
+        for (int round = 0; round < g_gt.promote_max; round++) {
+            int hot = -1; float hh = 0;
+            for (int q = 0; q < nj[dv]; q++) {
+                const int j = jobs[dv][q];
+                if (j < nr || failed[j]) continue;
+                const GSlot *g = &g_gt.s[gslot[j]];
+                if (!g->ring || g->key != li * E + ids[j]) continue;
+                const float h = g_gt.heat[g->key];
+                if (h > hh) { hh = h; hot = gslot[j]; }
+            }
+            if (hot < 0) break;
+            int cold = -1; float hc = 0;
+            for (int si = 0; si < g_gt.n; si++) {
+                const GSlot *g = &g_gt.s[si];
+                if (g->ring || g->key < 0 || g->dev != g_gt.s[hot].dev) continue;
+                const float h = g_gt.heat[g->key];
+                if (cold < 0 || h < hc) { hc = h; cold = si; }
+            }
+            if (cold < 0 || !(hh > 1.25f * hc + 4.0f)) break;
+            g_gt.s[hot].ring = 0; g_gt.s[cold].ring = 1;
+            g_gt.promoted++;
+        }
+    }
+}
 /* A group on the card and the CPU together: ids[0..nr) the card's residents (slots NULL), then nb
  * experts with their bytes in RAM; of those the share the card streams goes to it, the busiest
  * first in a prompt (the card's GEMM takes rows the CPU's GEMV does not), the rest to the CPU. */
@@ -1713,7 +1772,7 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
         jobs[dv][nj[dv]++] = j;
         ergo_where_add(phase, EW_CARD0 + dv, first[j + 1] - first[j]);
     }
-    int ns = (int)(g_gt.share[phase] * (float)nb + 0.5f);
+    int ns = (int)(g_gt.share[phase] * (float)nb);   /* rounded down: below 1 the CPU keeps one of a decode step's few */
     /* each card's ring slots, least recently used first: a card's thread takes its jobs one after another,
      * so a slot takes a second streamed expert once its first is done (the ring capped a prompt
      * group's share at its 16 slots, and the CPU computed the rest: 74 s against the card's 35) */
@@ -1780,8 +1839,10 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
     if (nj[0] + nj[1] > nr && nc > 0) {
         float *sh = &g_gt.share[phase];
         if (gms < 0.85 * tc) *sh += 0.04f; else if (gms > 1.15 * tc) *sh -= 0.04f;
+        static float smax = -1.f;
+        if (smax < 0.f) { const char *e = getenv("ERGO_SHARE_MAX"); smax = e && *e ? (float)atof(e) : 0.95f; }
         if (*sh < 0.f) *sh = 0.f;
-        if (*sh > 1.f) *sh = 1.f;
+        if (*sh > smax) *sh = smax;
     }
     /* what a card could not do: the CPU, its bytes into RAM first for a resident */
     int nf = 0, fj[4096 + 256];
@@ -1797,6 +1858,7 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
             fj[nf++] = j;
         }
     if (nf) cpu_experts(m, li, slots, fj, nf, first, xg, u, d, 0);
+    if (g_gt.heat) gt_promote(li, E, ids, all, nr, first, gslot, jobs, nj, failed);
 }
 #endif
 
@@ -1805,14 +1867,14 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
 /* The expert tier's counters at a moment, for a request's (or the run's) share of them */
 typedef struct {
     ErgoWhere w;
-    uint64_t miss, bytes_read, streamed, stream_bytes, fails;
+    uint64_t miss, bytes_read, streamed, stream_bytes, fails, promoted;
     double t_disk, t_expert, gpu_ms, cpu_ms, wait_ms;
 } ErgoTierSnap;
 static void ergo_tier_snap(const Model *m, ErgoTierSnap *t) {
     memset(t, 0, sizeof(*t));
     t->w = g_where; t->miss = m->miss; t->bytes_read = m->bytes_read; t->t_disk = m->t_disk; t->t_expert = m->t_expert;
 #ifdef COLI_CUDA
-    t->streamed = g_gt.streamed; t->stream_bytes = g_gt.stream_bytes; t->fails = g_gt.fails;
+    t->streamed = g_gt.streamed; t->stream_bytes = g_gt.stream_bytes; t->fails = g_gt.fails; t->promoted = g_gt.promoted;
     t->gpu_ms = g_gt.gpu_ms; t->cpu_ms = g_gt.cpu_ms; t->wait_ms = g_gt.wait_ms;
 #endif
 }
@@ -1838,10 +1900,11 @@ static void ergo_where_report(const Model *m, const char *what, const ErgoTierSn
                 (unsigned long long)ex[EW_CARD0], (unsigned long long)ex[EW_CARD1],
                 (unsigned long long)ex[EW_STREAM], (unsigned long long)ex[EW_CPU]);
     }
-    fprintf(stderr, "[ergo] tier %s: %.2f GB over the bus (%llu streamed, %llu failed), %llu disk reads (%.2f GB, %.2fs); "
+    fprintf(stderr, "[ergo] tier %s: %.2f GB over the bus (%llu streamed, %llu failed, %llu promoted), %llu disk reads (%.2f GB, %.2fs); "
                     "experts %.2fs, card %.2fs, CPU %.2fs, waited %.2fs for the card\n",
             what, (now.stream_bytes - since->stream_bytes) / 1e9, (unsigned long long)(now.streamed - since->streamed),
-            (unsigned long long)(now.fails - since->fails), (unsigned long long)(now.miss - since->miss),
+            (unsigned long long)(now.fails - since->fails), (unsigned long long)(now.promoted - since->promoted),
+            (unsigned long long)(now.miss - since->miss),
             (now.bytes_read - since->bytes_read) / 1e9, now.t_disk - since->t_disk, now.t_expert - since->t_expert,
             (now.gpu_ms - since->gpu_ms) / 1e3, (now.cpu_ms - since->cpu_ms) / 1e3, (now.wait_ms - since->wait_ms) / 1e3);
 }
