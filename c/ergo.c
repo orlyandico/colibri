@@ -113,17 +113,23 @@ enum { PX_ENSURE, PX_GATHER, PX_SPLIT, PX_CPU, PX_WAIT, PX_CARD, PX_PROMOTE, PX_
 static const char *const g_px_names[PX_N] = {"RAM lookup + disk", "inputs", "split", "CPU's experts", "wait for the cards",
     "cards' experts (overlaps)", "promote + write-back", "expert norms"};
 static double g_px[PX_N];
+/* each card's per-expert path (gt_work): copies, up GEMV, relu^2 on the host, down GEMV, seconds; the batch */
+static double g_pxc[2][5];
 /* the profile so far, then zeroed: at a CLI run's end, after each served request */
 static void ergo_prof_report(void) {
     if (g_prof <= 0 || !g_pc_fw) return;
     double sum = 0;
-    fprintf(stderr, "[ergo] profile of %llu one-row forwards, ms a forward:", g_pc_fw);
+    fprintf(stderr, "[ergo] profile of %llu %s, ms a forward:", g_pc_fw, g_prof == 2 ? "prompt blocks" : "one-row forwards");
     for (int k = 0; k < PF_N; k++) { sum += g_pt[k]; fprintf(stderr, " %s %.2f (%llu)", g_pf_names[k], g_pt[k] * 1e3 / g_pc_fw, g_pc[k] / g_pc_fw); }
     fprintf(stderr, "; unaccounted %.2f; forward %.2f\n", (g_pt_fw - sum) * 1e3 / g_pc_fw, g_pt_fw * 1e3 / g_pc_fw);
     fprintf(stderr, "[ergo] profile, inside the routed experts, ms a forward:");
     for (int k = 0; k < PX_N; k++) fprintf(stderr, " %s %.2f", g_px_names[k], g_px[k] * 1e3 / g_pc_fw);
     fprintf(stderr, "\n");
-    memset(g_pt, 0, sizeof g_pt); memset(g_pc, 0, sizeof g_pc); memset(g_px, 0, sizeof g_px);
+    for (int dv = 0; dv < 2; dv++)
+        fprintf(stderr, "[ergo] profile, card %d's experts, ms a forward: copies %.2f, up GEMV %.2f, relu^2 on the host %.2f, "
+                        "down GEMV %.2f, decode batch %.2f\n", dv, g_pxc[dv][0] * 1e3 / g_pc_fw, g_pxc[dv][1] * 1e3 / g_pc_fw,
+                g_pxc[dv][2] * 1e3 / g_pc_fw, g_pxc[dv][3] * 1e3 / g_pc_fw, g_pxc[dv][4] * 1e3 / g_pc_fw);
+    memset(g_pt, 0, sizeof g_pt); memset(g_pc, 0, sizeof g_pc); memset(g_px, 0, sizeof g_px); memset(g_pxc, 0, sizeof g_pxc);
     g_pt_fw = 0; g_pc_fw = 0;
 }
 #define PROF0 double _pt0 = g_prof_on ? now_s() : 0
@@ -1797,11 +1803,15 @@ static void *gt_work(void *arg) {
     GWork *w = (GWork *)arg;
     const double t0 = now_s();
     const int H = w->m->c.hidden, MI = w->m->c.moe_inter;
-    if (gt_work_batch(w)) { w->ms = (now_s() - t0) * 1e3; return NULL; }
+    const int pdv = w->nj > 0 && g_gt.ndev > 1 && g_gt.s[w->gslot[w->jobs[0]]].dev == g_gt.dev[1];
+    if (gt_work_batch(w)) { w->ms = (now_s() - t0) * 1e3; if (g_prof_on) g_pxc[pdv][4] += w->ms / 1e3; return NULL; }
+    double tp = g_prof_on ? now_s() : 0;
+#define PXC(k) do { if (g_prof_on) { const double t_ = now_s(); g_pxc[pdv][k] += t_ - tp; tp = t_; } } while (0)
     for (int k = 0; k < w->nj; k++) {
         const int j = w->jobs[k];
         GSlot *g = &g_gt.s[w->gslot[j]];
         const Slot *src = w->slots[j];
+        if (g_prof_on) tp = now_s();
         if (src) {   /* streamed: its bytes from the RAM slot to the card's */
             Slot *ps = (Slot *)src;
             if (g_gt.pin && !ps->pinned) ps->pinned = coli_cuda_host_register(ps->buf, ergo_slot_bytes(w->m)) ? 1 : -1;
@@ -1811,14 +1821,19 @@ static void *gt_work(void *arg) {
             __atomic_fetch_add(&g_gt.streamed, 1, __ATOMIC_RELAXED);
             __atomic_fetch_add(&g_gt.stream_bytes, (uint64_t)coli_cuda_tensor_bytes(g->up) + coli_cuda_tensor_bytes(g->down), __ATOMIC_RELAXED);
         } else __atomic_fetch_add(&g_gt.res_hits, 1, __ATOMIC_RELAXED);
+        PXC(0);
         const int r = w->first[j + 1] - w->first[j];
         if (!r) continue;
         float *u = w->u + (size_t)w->first[j] * MI, *d = w->d + (size_t)w->first[j] * H;
         ColiCudaTensor *tu = g->up, *td = g->down;
         if (!coli_cuda_matmul(&tu, u, w->xg + (size_t)w->first[j] * H, NULL, NULL, g_gt.fmt[0], r, H, MI, g->dev, 0)) { w->failed[j] = 1; continue; }
+        PXC(1);
         for (size_t i = 0; i < (size_t)r * MI; i++) u[i] = relu2(u[i]);
+        PXC(2);
         if (!coli_cuda_matmul(&td, d, u, NULL, NULL, g_gt.fmt[1], r, MI, H, g->dev, 0)) w->failed[j] = 1;
+        PXC(3);
     }
+#undef PXC
     w->ms = (now_s() - t0) * 1e3;
     return NULL;
 }
@@ -2289,7 +2304,7 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
     const int H = c->hidden;
     if (m->pos + n > m->ctx) { fprintf(stderr, "[ergo] context full (%d + %d > %d)\n", m->pos, n, m->ctx); exit(1); }
     if (g_prof < 0) g_prof = env_int("ERGO_PROF", 0);
-    g_prof_on = g_prof > 0 && n == 1;
+    g_prof_on = g_prof == 2 ? n > 16 : g_prof > 0 && n == 1;   /* ERGO_PROF=2: prompt blocks */
     const double tfw = g_prof_on ? now_s() : 0;
     int chained = 0;
 #ifdef COLI_CUDA
