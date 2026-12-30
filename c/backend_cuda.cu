@@ -5916,6 +5916,35 @@ static int hcg_ok(const DeviceContext *ctx);
  * multiple of 64; 0 where the device has no f16 fragments (the GEMV takes them) */
 static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st) {
     const bd_u32 *tab = bd_table(ctx);
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    /* no tensor-core tiles (below sm_70): Q8_0 and IQ2_S on the dp4a tiles (cuda_bd.cuh's bd_tile_dp4a_k) */
+    if (tab && !((uintptr_t)x & 15) && bd_tile_dp4a_takes(ctx->compute_major, t->fmt, t->I, S)) {
+        static int check = -1, checked = 0;
+        if (check < 0) { const char *e = getenv("COLI_CUDA_BD_DP4A_CHECK"); check = e && *e == '1'; }
+        if (!bd_tile_dp4a_launch(y, x, (const bd_u32 *)t->weights, tab, t->fmt, t->I, t->O, t->row_words, S, st)) return 0;
+        if (!cuda_ok(cudaGetLastError(), "dp4a tile launch")) return 0;
+        if (check && checked < 24) {   /* against the GEMV: the largest difference over the largest output */
+            checked++;
+            const size_t n = (size_t)S * t->O;
+            float *ref = nullptr;
+            if (cudaMalloc(&ref, n * sizeof(float)) == cudaSuccess &&
+                bd_gemv_launch(ref, x, (const bd_u32 *)t->weights, tab, t->fmt, t->I, t->O, t->row_words, S, ctx->smem_optin, 0, st)) {
+                float *a = (float *)malloc(n * sizeof(float)), *b = (float *)malloc(n * sizeof(float));
+                if (a && b && cudaMemcpyAsync(a, y, n * sizeof(float), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+                    cudaMemcpyAsync(b, ref, n * sizeof(float), cudaMemcpyDeviceToHost, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess) {
+                    double dmax = 0, bmax = 0;
+                    for (size_t i = 0; i < n; i++) { const double dd = fabs((double)a[i] - b[i]); if (dd > dmax) dmax = dd; if (fabs(b[i]) > bmax) bmax = fabs(b[i]); }
+                    fprintf(stderr, "[CUDA] dp4a tile check: fmt %d, %d x %d, %d rows: largest difference %.3g, %.3g of the largest output (%.3g)\n",
+                            t->fmt, t->O, t->I, S, dmax, bmax > 0 ? dmax / bmax : 0.0, bmax);
+                }
+                free(a); free(b);
+            }
+            if (ref) cudaFree(ref);
+            (void)cudaGetLastError();
+        }
+        return 1;
+    }
+#endif
     static int tiles = -1;
     if (tiles < 0) { const char *e = getenv("COLI_CUDA_BD_TILES"); tiles = !(e && *e == '0'); }   /* 0: a prompt's rows on the GEMV too */
     if (!tiles || !tab || ((uintptr_t)x & 15)) return 0;

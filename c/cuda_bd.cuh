@@ -2296,6 +2296,184 @@ static int bd_gemv_launch(float *y, const float *x, const bd_u32 *W, const bd_u3
     return bd_gemv_f_launch(y, x, W, tab, fmt, I, O, rowWords, S, smem_max, st);
 }
 
+/* ---- a prompt's rows of Q8_0 and IQ2_S on cards without tensor-core tiles (below sm_70) -------------
+ * bd_tile_dp4a_k: 32 rows of x by 64 outputs a block, a 256-wide slice of the inputs at a time. The
+ * block decodes its 64 weight rows' slice once into shared memory, in bdi_step's integer form (values
+ * as int8, one float scale a group of 16), beside the 32 rows of x quantized by bd_xq_quant; a thread
+ * takes 4 rows by 2 outputs, 16 inputs at a time (four dp4a an output, then acc += dx * (sw * sum)). */
+#define BDP_BM 32
+#define BDP_BN 64
+#define BDP_BK 256
+#define BDP_WP (BDP_BK + 16)   /* a row's bytes in shared memory: 16 past the slice, so 16-byte loads of 8 rows miss each other's banks */
+template <int T>
+__global__ static void __launch_bounds__(256) bd_tile_dp4a_k(float *__restrict__ y, const uint4 *__restrict__ gq, const bd_u32 *__restrict__ W,
+                                                             const bd_u32 *__restrict__ tab, int S, int I, int O, int rowWords, int kper) {
+    __shared__ __align__(16) signed char ws[BDP_BN * BDP_WP];
+    __shared__ __align__(16) signed char xsm[BDP_BM * BDP_WP];
+    __shared__ float wsc[BDP_BN][BDP_BK / 16 + 1];
+    __shared__ float xsc[BDP_BM][BDP_BK / 32];
+    __shared__ float wmn[T == 12 ? BDP_BN : 1][BDP_BK / 16 + 1];   /* Q4_K: dmin * m a group of 16 */
+    __shared__ int xsm16[T == 12 ? BDP_BM : 1][BDP_BK / 16];        /* Q4_K: x's sums of 16 */
+    const int tid = (int)threadIdx.x, tx = tid & 31, ty = tid >> 5;
+    const int o0 = (int)blockIdx.x * BDP_BN, s0 = (int)blockIdx.y * BDP_BM;
+    const int qr = bd_xq_row(I), nb = I / 32;
+    const float *gdx = reinterpret_cast<const float *>(gq + (size_t)S * qr);
+    const int *gxs = reinterpret_cast<const int *>(gdx + (size_t)S * nb);
+    const int kb = (int)blockIdx.z * kper, ke = min(I, kb + kper);   /* this block's inputs (split-K) */
+    if (gridDim.z > 1) y += (size_t)blockIdx.z * S * O;             /* its partial sums' place */
+    float acc[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) { acc[i][0] = 0.f; acc[i][1] = 0.f; }
+    for (int k0 = kb; k0 < ke; k0 += BDP_BK) {
+        for (int i = tid; i < BDP_BM * 16; i += 256) {   /* x: 32 rows of 256 codes */
+            const int r = i >> 4, c = i & 15, s = s0 + r;
+            const uint4 v = s < S ? gq[(size_t)s * qr + bd_x4(k0 / 16 + c)] : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4 *>(xsm + r * BDP_WP + 16 * c) = v;
+        }
+        for (int i = tid; i < BDP_BM * 8; i += 256) {
+            const int r = i >> 3, c = i & 7, s = s0 + r;
+            xsc[r][c] = s < S ? gdx[(size_t)s * nb + k0 / 32 + c] : 0.f;
+        }
+        if (T == 12)
+            for (int i = tid; i < BDP_BM * 16; i += 256) {
+                const int r = i >> 4, c = i & 15, s = s0 + r;
+                xsm16[r][c] = s < S ? gxs[(size_t)s * (I / 16) + k0 / 16 + c] : 0;
+            }
+        {   /* the weights: 4 threads a row, 64 inputs each */
+            const int r = tid >> 2, part = tid & 3, o = o0 + r;
+            #pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const int g32 = 2 * part + h;   /* this thread's two blocks of 32 within the slice */
+                bd_u32 wv[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                float c0 = 0.f, c1 = 0.f, m0 = 0.f;
+                if (o < O) {
+                    const bd_u32 *Wr = W + (size_t)o * rowWords;
+                    if (T == 22) {
+                        const bd_u32 base = (bd_u32)(k0 / 256) * 82u, ib = (bd_u32)g32;
+                        const bd_u32 ix = bd_ldu(Wr, base + 2u + 4u * ib), sg = bd_ldu(Wr, base + 34u + 4u * ib);
+                        const bd_u32 hb = bd_u8at(Wr, base + 66u + ib), scb = bd_u8at(Wr, base + 74u + ib);
+                        const float d = bd_f16at(Wr, base);
+                        #pragma unroll
+                        for (int l = 0; l < 4; l++) {
+                            const bd_u32 idx = ((ix >> (8u * l)) & 255u) | (((hb >> (2u * l)) & 3u) << 8), s8 = sg >> (8u * l);
+                            wv[2 * l] = bdi_neg(__ldg(tab + BDT_IQ2S + 2u * idx), s8);
+                            wv[2 * l + 1] = bdi_neg(__ldg(tab + BDT_IQ2S + 2u * idx + 1u), s8 >> 4);
+                        }
+                        c0 = d * (0.5f + (float)(scb & 15u)) * 0.25f; c1 = d * (0.5f + (float)(scb >> 4)) * 0.25f;
+                    } else if (T == 12) {   /* Q4_K: 144 bytes a 256; sub-block g32's nibbles, its 6-bit scale and min */
+                        const bd_u32 base = (bd_u32)(k0 / 256) * 144u, j = (bd_u32)g32;
+                        const float d = bd_f16at(Wr, base), dmin = bd_f16at(Wr, base + 2u);
+                        bd_u32 sc, mn;
+                        if (j < 4u) { sc = bd_u8at(Wr, base + 4u + j) & 63u; mn = bd_u8at(Wr, base + 8u + j) & 63u; }
+                        else {
+                            /* get_scale_min_k4: q[j + 4]'s nibbles, the top two bits of q[j - 4] and q[j] (q: the 12 bytes at 4) */
+                            const bd_u32 q4 = bd_u8at(Wr, base + 8u + j);
+                            sc = (q4 & 15u) | ((bd_u8at(Wr, base + j) >> 6) << 4);
+                            mn = (q4 >> 4) | ((bd_u8at(Wr, base + 4u + j) >> 6) << 4);
+                        }
+                        const bd_u32 qb = base + 16u + 32u * (j >> 1), sh = 4u * (j & 1u);
+                        #pragma unroll
+                        for (int k = 0; k < 8; k++) wv[k] = (bd_ldu(Wr, qb + 4u * k) >> sh) & 0x0F0F0F0Fu;
+                        c0 = c1 = d * (float)sc; m0 = dmin * (float)mn;
+                    } else {   /* Q8_0: 34 bytes a block of 32 */
+                        const bd_u32 base = (bd_u32)(k0 / 32 + g32) * 34u;
+                        #pragma unroll
+                        for (int k = 0; k < 8; k++) wv[k] = bd_ldu(Wr, base + 2u + 4u * k);
+                        c0 = c1 = bd_f16at(Wr, base);
+                    }
+                }
+                *reinterpret_cast<uint4 *>(ws + r * BDP_WP + 32 * g32) = make_uint4(wv[0], wv[1], wv[2], wv[3]);
+                *reinterpret_cast<uint4 *>(ws + r * BDP_WP + 32 * g32 + 16) = make_uint4(wv[4], wv[5], wv[6], wv[7]);
+                wsc[r][2 * g32] = c0; wsc[r][2 * g32 + 1] = c1;
+                if (T == 12) { wmn[r][2 * g32] = m0; wmn[r][2 * g32 + 1] = m0; }
+            }
+        }
+        __syncthreads();
+        #pragma unroll 4
+        for (int g = 0; g < BDP_BK / 16; g++) {
+            const int4 wa = *reinterpret_cast<const int4 *>(ws + tx * BDP_WP + 16 * g);
+            const int4 wb = *reinterpret_cast<const int4 *>(ws + (tx + 32) * BDP_WP + 16 * g);
+            const float sa = wsc[tx][g], sb = wsc[tx + 32][g];
+            const float ma = T == 12 ? wmn[tx][g] : 0.f, mb = T == 12 ? wmn[tx + 32][g] : 0.f;
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const int r = ty * 4 + i;
+                const int4 xv = *reinterpret_cast<const int4 *>(xsm + r * BDP_WP + 16 * g);
+                const float dxv = xsc[r][g >> 1];
+                int pa = bd_dp4a(wa.x, xv.x, 0); pa = bd_dp4a(wa.y, xv.y, pa); pa = bd_dp4a(wa.z, xv.z, pa); pa = bd_dp4a(wa.w, xv.w, pa);
+                int pb = bd_dp4a(wb.x, xv.x, 0); pb = bd_dp4a(wb.y, xv.y, pb); pb = bd_dp4a(wb.z, xv.z, pb); pb = bd_dp4a(wb.w, xv.w, pb);
+                if (T == 12) {
+                    const float xsv = (float)xsm16[r][g];
+                    acc[i][0] += dxv * (sa * (float)pa - ma * xsv);
+                    acc[i][1] += dxv * (sb * (float)pb - mb * xsv);
+                } else {
+                    acc[i][0] += dxv * (sa * (float)pa);
+                    acc[i][1] += dxv * (sb * (float)pb);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int s = s0 + ty * 4 + i;
+        if (s >= S) continue;
+        if (o0 + tx < O) y[(size_t)s * O + o0 + tx] = acc[i][0];
+        if (o0 + tx + 32 < O) y[(size_t)s * O + o0 + tx + 32] = acc[i][1];
+    }
+}
+/* whether bd_tile_dp4a_k takes S rows of a matrix of type fmt and I inputs on this device */
+static inline int bd_tile_dp4a_takes(int major, int fmt, int I, int S) {
+    static int on = -1;
+    if (on < 0) { const char *e = std::getenv("COLI_CUDA_BD_DP4A"); on = !(e && *e == '0'); }
+    return on && major < 7 && (fmt == 108 || fmt == 112 || fmt == 122) && I % BDP_BK == 0 && S > 8;
+}
+/* the split-K partial sums added in z order: y[i] = sum_z part[z][i] */
+__global__ static void bd_tile_reduce_k(float *__restrict__ y, const float *__restrict__ part, int nz, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = part[i];
+    for (int z = 1; z < nz; z++) v += part[(size_t)z * n + i];
+    y[i] = v;
+}
+/* each device's partial-sum buffer, grown as needed (the card threads use one device each) */
+static std::mutex g_bdp_mu;
+static float *g_bdp_part[16]; static size_t g_bdp_cap[16];
+static float *bd_tile_part(int dev, size_t bytes) {
+    if (dev < 0 || dev >= 16) return nullptr;
+    std::lock_guard<std::mutex> lk(g_bdp_mu);
+    if (g_bdp_cap[dev] < bytes) {
+        if (g_bdp_part[dev]) cudaFree(g_bdp_part[dev]);
+        g_bdp_part[dev] = nullptr; g_bdp_cap[dev] = 0;
+        if (cudaMalloc(&g_bdp_part[dev], bytes) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+        g_bdp_cap[dev] = bytes;
+    }
+    return g_bdp_part[dev];
+}
+static inline int bd_tile_dp4a_launch(float *y, const float *x, const bd_u32 *W, const bd_u32 *tab, int fmt, int I, int O, int rowWords, int S,
+                                      cudaStream_t st) {
+    const uint4 *gq = bd_xq_quant(x, S, I, st);
+    if (!gq) return 0;
+    dim3 g((unsigned)((O + BDP_BN - 1) / BDP_BN), (unsigned)((S + BDP_BM - 1) / BDP_BM));
+    /* too few blocks for the card's multiprocessors: the inputs over up to 8 blocks along z */
+    int nz = 1, dev = 0;
+    (void)cudaGetDevice(&dev);
+    while (nz < 8 && (long long)g.x * g.y * nz < 240 && (I / BDP_BK) / (nz * 2) >= 2) nz *= 2;
+    const int kper = (I / BDP_BK + nz - 1) / nz * BDP_BK;
+    float *out = y;
+    if (nz > 1 && !(out = bd_tile_part(dev, (size_t)nz * S * O * sizeof(float)))) { nz = 1; out = y; }
+    g.z = (unsigned)nz;
+    const int kp = nz > 1 ? kper : I;
+    if (fmt == 122) bd_tile_dp4a_k<22><<<g, 256, 0, st>>>(out, gq, W, tab, S, I, O, rowWords, kp);
+    else if (fmt == 112) bd_tile_dp4a_k<12><<<g, 256, 0, st>>>(out, gq, W, tab, S, I, O, rowWords, kp);
+    else bd_tile_dp4a_k<8><<<g, 256, 0, st>>>(out, gq, W, tab, S, I, O, rowWords, kp);
+    if (nz > 1) {
+        const size_t n = (size_t)S * O;
+        bd_tile_reduce_k<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(y, out, nz, n);
+    }
+    return 1;
+}
+
 /* ---- one launch for a decode step's experts: bd_gemv_i8_k<T, 1, GQ> for each, a block's z its expert ----
  * Up to BD_BATCH_MAX matrices of one type and shape, each against one row of x quantized once for all of
  * them (rows r[z] of gq's Stot): each block's steps and sums are bd_gemv_i8_k<T, 1, true, false>'s, the same
