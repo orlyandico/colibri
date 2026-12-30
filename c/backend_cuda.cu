@@ -12435,6 +12435,16 @@ extern "C" int coli_cuda_pipe_silu_mul(int device,float *gate_dev,const float *u
     silu_mul<<<(unsigned)((n+255)/256),256>>>(gate_dev,up_dev,n);
     return cuda_ok(cudaGetLastError(),"pipe silu mul");
 }
+__global__ static void pipe_relu2_k(float *x,size_t n){
+    const size_t i=(size_t)blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n){ const float v=x[i]; x[i]=v>0.f?v*v:0.f; }
+}
+extern "C" int coli_cuda_pipe_relu2(int device,float *x_dev,size_t n){
+    if (fault_injected()) return 0;
+    DeviceContext *ctx=find_ctx(device); if(!n||!select_ctx(ctx)) return 0;
+    pipe_relu2_k<<<(unsigned)((n+255)/256),256>>>(x_dev,n);
+    return cuda_ok(cudaGetLastError(),"pipe relu2");
+}
 extern "C" int coli_cuda_pipe_add(int device,float *x_dev,const float *t_dev,size_t n){
     if (fault_injected()) return 0;
     DeviceContext *ctx=find_ctx(device); if(!n||!select_ctx(ctx)) return 0;

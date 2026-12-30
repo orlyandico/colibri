@@ -430,6 +430,8 @@ COLI_CUDA_DLLEXPORT int coli_cuda_pipe_rmsnorm(int device,float *y_dev,const flo
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_rope(int device,float *v_dev,const int *pos_dev,int rows,
                         int stride,int offset,int R,int heads,float theta);
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_silu_mul(int device,float *gate_dev,const float *up_dev,size_t n);
+/* x = x > 0 ? x * x : 0 in place (ungated ReLU^2 experts) */
+COLI_CUDA_DLLEXPORT int coli_cuda_pipe_relu2(int device,float *x_dev,size_t n);
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_add(int device,float *x_dev,const float *t_dev,size_t n);
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_rows_add(int device,float *x_dev,const float *partial_dev,
                             const int *rows_dev,int nrows,int D);

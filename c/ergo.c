@@ -1708,10 +1708,96 @@ typedef struct {
     Model *m; const int *jobs; int nj; Slot *const *slots; const int *gslot; const int *first;
     const float *xg; float *u; float *d; int *failed; double ms;
 } GWork;
+/* A card's jobs of a decode or verify step in one batch: the rows of x in one upload, each expert's up
+ * GEMV, relu^2 and down GEMV queued on the device (the kernels coli_cuda_matmul runs, relu2's
+ * arithmetic: the same bits), the outputs in one download. A streamed expert's bytes go over first, as
+ * in the per-expert path. 0 when the rows do not fit the card's buffers (the caller takes the per-expert
+ * path), 1 when done (a job that failed is marked in failed[]). */
+#define GT_BATCH_ROWS 256
+static struct { float *x, *u, *d, *hx, *hd; } g_gtb[2];
+static int gt_work_batch(GWork *w) {
+    static int on = -1;
+    if (on < 0) on = env_int("ERGO_CUDA_BATCH", 1);
+    if (!on || w->nj < 1) return 0;
+    const int H = w->m->c.hidden, MI = w->m->c.moe_inter;
+    int rows = 0;
+    for (int k = 0; k < w->nj; k++) rows += w->first[w->jobs[k] + 1] - w->first[w->jobs[k]];
+    if (rows < 1 || rows > GT_BATCH_ROWS) return 0;
+    const int dev = g_gt.s[w->gslot[w->jobs[0]]].dev, dv = g_gt.ndev > 1 && dev == g_gt.dev[1];
+    if (!g_gtb[dv].x) {
+        g_gtb[dv].x = (float *)coli_cuda_pipe_alloc(dev, (size_t)GT_BATCH_ROWS * H * sizeof(float));
+        g_gtb[dv].u = (float *)coli_cuda_pipe_alloc(dev, (size_t)GT_BATCH_ROWS * MI * sizeof(float));
+        g_gtb[dv].d = (float *)coli_cuda_pipe_alloc(dev, (size_t)GT_BATCH_ROWS * H * sizeof(float));
+        g_gtb[dv].hx = xmalloc((size_t)GT_BATCH_ROWS * H * sizeof(float), "card batch x");
+        g_gtb[dv].hd = xmalloc((size_t)GT_BATCH_ROWS * H * sizeof(float), "card batch y");
+        if (!g_gtb[dv].x || !g_gtb[dv].u || !g_gtb[dv].d) { on = 0; return 0; }   /* no room: the per-expert path */
+    }
+    float *x = g_gtb[dv].x, *u = g_gtb[dv].u, *dd = g_gtb[dv].d, *hx = g_gtb[dv].hx, *hd = g_gtb[dv].hd;
+    int off[4096 + 256], at = 0;
+    for (int k = 0; k < w->nj; k++) {
+        const int j = w->jobs[k], r = w->first[j + 1] - w->first[j];
+        off[k] = at;
+        memcpy(hx + (size_t)at * H, w->xg + (size_t)w->first[j] * H, (size_t)r * H * sizeof(float));
+        at += r;
+    }
+    if (!coli_cuda_pipe_upload(dev, x, hx, (size_t)rows * H * sizeof(float))) return 0;
+    for (int k = 0; k < w->nj; k++) {   /* the residents first (the job list has them first), then the streamed */
+        const int j = w->jobs[k], r = w->first[j + 1] - w->first[j];
+        GSlot *g = &g_gt.s[w->gslot[j]];
+        const Slot *src = w->slots[j];
+        if (src) {
+            Slot *ps = (Slot *)src;
+            if (g_gt.pin && !ps->pinned) ps->pinned = coli_cuda_host_register(ps->buf, ergo_slot_bytes(w->m)) ? 1 : -1;
+            if (!coli_cuda_tensor_overwrite(g->up, src->part[0], NULL) || !coli_cuda_tensor_overwrite(g->down, src->part[1], NULL)) {
+                w->failed[j] = 1; continue;
+            }
+            __atomic_fetch_add(&g_gt.streamed, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_gt.stream_bytes, (uint64_t)coli_cuda_tensor_bytes(g->up) + coli_cuda_tensor_bytes(g->down), __ATOMIC_RELAXED);
+        } else __atomic_fetch_add(&g_gt.res_hits, 1, __ATOMIC_RELAXED);
+        if (!r) continue;
+        float *uk = u + (size_t)off[k] * MI, *dk = dd + (size_t)off[k] * H;
+        if (!coli_cuda_pipe_gemm(g->up, uk, x + (size_t)off[k] * H, r) || !coli_cuda_pipe_relu2(dev, uk, (size_t)r * MI) ||
+            !coli_cuda_pipe_gemm(g->down, dk, uk, r))
+            w->failed[j] = 1;
+    }
+    if (!coli_cuda_pipe_download(dev, dd, hd, (size_t)rows * H * sizeof(float))) {
+        for (int k = 0; k < w->nj; k++) w->failed[w->jobs[k]] = 1;
+        return 1;
+    }
+    for (int k = 0; k < w->nj; k++) {
+        const int j = w->jobs[k], r = w->first[j + 1] - w->first[j];
+        if (!w->failed[j] && r) memcpy(w->d + (size_t)w->first[j] * H, hd + (size_t)off[k] * H, (size_t)r * H * sizeof(float));
+    }
+    /* ERGO_CUDA_BATCH_CHECK=1: each job again through the per-expert path (its slot still holds the
+     * expert), byte for byte against the batch's output */
+    static int check = -1;
+    if (check < 0) check = env_int("ERGO_CUDA_BATCH_CHECK", 0);
+    if (check) {
+        static unsigned long long checked, differ;
+        float *tu = xmalloc((size_t)GT_BATCH_ROWS * MI * sizeof(float), "check up"), *td = xmalloc((size_t)GT_BATCH_ROWS * H * sizeof(float), "check down");
+        for (int k = 0; k < w->nj; k++) {
+            const int j = w->jobs[k], r = w->first[j + 1] - w->first[j];
+            if (w->failed[j] || !r) continue;
+            GSlot *g = &g_gt.s[w->gslot[j]];
+            ColiCudaTensor *a = g->up, *b = g->down;
+            if (!coli_cuda_matmul(&a, tu, w->xg + (size_t)w->first[j] * H, NULL, NULL, g_gt.fmt[0], r, H, MI, g->dev, 0)) continue;
+            for (size_t i = 0; i < (size_t)r * MI; i++) tu[i] = relu2(tu[i]);
+            if (!coli_cuda_matmul(&b, td, tu, NULL, NULL, g_gt.fmt[1], r, MI, H, g->dev, 0)) continue;
+            const int bad = memcmp(td, w->d + (size_t)w->first[j] * H, (size_t)r * H * sizeof(float)) != 0;
+            const unsigned long long c = __atomic_add_fetch(&checked, 1, __ATOMIC_RELAXED);
+            const unsigned long long dfr = bad ? __atomic_add_fetch(&differ, 1, __ATOMIC_RELAXED) : __atomic_load_n(&differ, __ATOMIC_RELAXED);
+            if (c % 5000 == 0 || (bad && dfr == 1))
+                fprintf(stderr, "[ergo] batch check: %llu experts compared with the per-expert path, %llu differ\n", c, dfr);
+        }
+        free(tu); free(td);
+    }
+    return 1;
+}
 static void *gt_work(void *arg) {
     GWork *w = (GWork *)arg;
     const double t0 = now_s();
     const int H = w->m->c.hidden, MI = w->m->c.moe_inter;
+    if (gt_work_batch(w)) { w->ms = (now_s() - t0) * 1e3; return NULL; }
     for (int k = 0; k < w->nj; k++) {
         const int j = w->jobs[k];
         GSlot *g = &g_gt.s[w->gslot[j]];
