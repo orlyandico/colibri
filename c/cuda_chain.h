@@ -120,6 +120,17 @@ static inline size_t cc_kvq_bytes(int KVH, int cap, int D, int bits) {
  * positions (row s sees max(0, pos - win + 1)..pos; 0 = all), and with sink a logit per head
  * at snk[sink_off + h] that joins the softmax's denominator only. No selection list. */
 typedef struct { CcAttn a; int win, sink, sink_off; } CcAttnW;
+/* Ergo's attention prologue (ergo_cuchain.h): S rows of qkv (row stride q_row floats: H query heads of hd, then KVH
+ * key heads, then KVH value heads). Each query and key head through RMSNorm with the hd weights at qn_off / kn_off
+ * of w (the sum of squares in double; w * (x * r)); then with rope RoPE over interleaved pairs (2i, 2i + 1) at
+ * position pos_base + s, the angle pos * w[if_off + i] in double, else times scale (0: none); the key heads, and
+ * the value heads as they are, into kc and vc at row r (pos, or pos % ring with ring > 0) of a head-major cache of
+ * cap rows, element ((kvh * cap) + r) * hd + d. The query and key heads are written back in place. */
+typedef struct { int S, H, KVH, hd, q_row, pos_base, cap, ring, rope, qn_off, kn_off, if_off; float eps, scale; } CcErgoQkn;
+/* Ergo's K/V rows between position-major arrays k and v (S rows of KVH * hd: row s the position pos_base + s)
+ * and the head-major caches kc and vc of cap rows (row pos, or pos % ring with ring > 0): dir 0 into the caches,
+ * 1 out of them */
+typedef struct { int S, KVH, hd, pos_base, cap, ring, dir; } CcErgoKv;
 /* chain_dnconv.comp */
 /* order 0, 1: Gated DeltaNet's (the sum's two orders); 2: LFM3's gated convolution, input rows B | C | x
  * of CD channels, out = C * conv(B * x), no activation (cc_lfm3_ready) */
@@ -926,6 +937,10 @@ typedef struct ColiCudaChainOps {
     int  (*host_eval)(void (*run)(void *, int), void *ctx, int layer);
     /* Optional tail. Same lifetime and cancellation contract as host_eval. */
     int (*eval_misses)(const CcHostRoute *, void (*)(void *, int), void *, unsigned long long *skipped);
+    /* ergo_qkn (2026-12-31): Ergo's attention prologue (CcErgoQkn); ergo_kv: its K/V rows between the host's
+     * position-major form and the head-major cache (CcErgoKv). Absent: Ergo's attention stays on the host. */
+    int  (*ergo_qkn)(CcBuf *qkv, CcBuf *w, CcBuf *kc, CcBuf *vc, const CcErgoQkn *p);
+    int  (*ergo_kv)(CcBuf *k, CcBuf *v, CcBuf *kc, CcBuf *vc, const CcErgoKv *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1541,6 +1556,17 @@ static inline int cc_rope_f16_ready(void) {
 }
 static inline int cc_rope_f16(CcBuf *x, CcBuf *v, CcBuf *cs, const CcRope *p, int seg) {
     return cc_rope_f16_ready() ? cc_ops()->rope_f16(x, v, cs, p, seg) : 0;
+}
+static inline int cc_attn_wr_ready(void);
+static inline int cc_ergo_attn_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, ergo_kv) + sizeof t->ergo_kv && t->ergo_qkn && t->ergo_kv && cc_attn_wr_ready();
+}
+static inline int cc_ergo_qkn(CcBuf *qkv, CcBuf *w, CcBuf *kc, CcBuf *vc, const CcErgoQkn *p) {
+    return cc_ergo_attn_ready() ? cc_ops()->ergo_qkn(qkv, w, kc, vc, p) : 0;
+}
+static inline int cc_ergo_kv(CcBuf *k, CcBuf *v, CcBuf *kc, CcBuf *vc, const CcErgoKv *p) {
+    return cc_ergo_attn_ready() ? cc_ops()->ergo_kv(k, v, kc, vc, p) : 0;
 }
 static inline int cc_ergo_ready(void) {
     const ColiCudaChainOps *t = cc_ops();

@@ -42,7 +42,13 @@ typedef struct {
     int *sel; float *wt;
     unsigned long long steps, frames;
     double wait_ms;
+    /* attention on the card (ERGO_CUDA_ATTN): each layer's K and V cache, head-major (a global layer's kv_cap rows,
+     * a sliding one's ring), the q/k norm weights and inv_freq (wa), the sync's staging, the check's */
+    int att, kv_cap, ring, chk;
+    CcBuf **kc, **vc, *wa, *sk, *sv, *up_k, *up_v, *dn_k, *dn_v, *dn_ctx;
+    double chk_max; unsigned long long chk_n;
 } ErgoCc;
+#define ECC_KV_CH 512   /* K/V rows a sync moves at a time */
 static ErgoCc g_ecc;
 
 static inline size_t ecc_w(int li, int k) { return ((size_t)li * EC_NW + (size_t)k) * (size_t)g_ecc.H; }
@@ -113,6 +119,48 @@ static int ecc_init(Model *m) {
     E->lg_h = xmalloc((size_t)R * NE * 4, "chain logits"); E->pf_h = xmalloc((size_t)NE * 4, "chain read-ahead");
     E->sel = xmalloc((size_t)R * c->topk * sizeof(int), "chain routes"); E->wt = xmalloc((size_t)R * c->topk * 4, "chain weights");
     E->ok = 1;
+    if (cc_ergo_attn_ready() && env_int("ERGO_CUDA_ATTN", 1)) {
+        const int hd = c->head_dim, KVH = c->kv_heads, kd = KVH * hd;
+        E->kv_cap = env_int("ERGO_CUDA_KV_CAP", 8192);
+        E->ring = c->window + R - 1;   /* cc_attn_wr: the window and a step's rows */
+        E->chk = env_int("ERGO_CUDA_ATTN_CHECK", 0);
+        E->kc = calloc((size_t)L, sizeof *E->kc); E->vc = calloc((size_t)L, sizeof *E->vc);
+        int ok = E->kc && E->vc && E->kv_cap >= R;
+        size_t bytes = 0;
+        for (int li = 0; li < L && ok; li++) {
+            const size_t b = (size_t)KVH * (c->global[li] ? E->kv_cap : E->ring) * hd * 4;
+            ok = (E->kc[li] = cc_buf(b, CC_DEV)) && (E->vc[li] = cc_buf(b, CC_DEV));
+            bytes += 2 * b;
+        }
+        const size_t nwa = (size_t)L * 2 * hd + hd / 2;
+        ok = ok && (E->wa = cc_buf(nwa * 4, CC_DEV)) && (E->sk = cc_buf((size_t)ECC_KV_CH * kd * 4, CC_DEV)) &&
+             (E->sv = cc_buf((size_t)ECC_KV_CH * kd * 4, CC_DEV)) && (E->up_k = cc_buf((size_t)ECC_KV_CH * kd * 4, CC_UP)) &&
+             (E->up_v = cc_buf((size_t)ECC_KV_CH * kd * 4, CC_UP)) && (E->dn_k = cc_buf((size_t)ECC_KV_CH * kd * 4, CC_DOWN)) &&
+             (E->dn_v = cc_buf((size_t)ECC_KV_CH * kd * 4, CC_DOWN)) && (E->dn_ctx = cc_buf((size_t)R * qd * 4, CC_DOWN));
+        if (ok) {
+            float *w = xmalloc(nwa * 4, "chain attention weights");
+            for (int li = 0; li < L; li++) {
+                memcpy(w + (size_t)li * 2 * hd, m->L[li].qn, (size_t)hd * 4);
+                memcpy(w + (size_t)li * 2 * hd + hd, m->L[li].kn, (size_t)hd * 4);
+            }
+            for (int i = 0; i < hd / 2; i++) w[(size_t)L * 2 * hd + i] = 1.0f / powf(c->theta, (float)(2 * i) / (float)hd);   /* rope_init's */
+            ok = cc_begin() && cc_write(E->wa, 0, w, nwa * 4) && cc_submit(1);
+            free(w);
+        }
+        if (ok) {
+            E->att = 1;
+            fprintf(stderr, "[ergo] CUDA chain: attention on the card, the global layers' K/V for %d positions and the sliding "
+                            "layers' rings of %d (%.2f GB); past %d the host's (ERGO_CUDA_ATTN=0: the host's always)\n",
+                    E->kv_cap, E->ring, bytes / 1e9, E->kv_cap);
+        } else {
+            for (int li = 0; li < L; li++) { if (E->kc && E->kc[li]) cc_free(E->kc[li]); if (E->vc && E->vc[li]) cc_free(E->vc[li]); }
+            free(E->kc); free(E->vc); E->kc = E->vc = NULL;
+            CcBuf *more[] = {E->wa, E->sk, E->sv, E->up_k, E->up_v, E->dn_k, E->dn_v, E->dn_ctx};
+            for (size_t i = 0; i < sizeof more / sizeof *more; i++) if (more[i]) cc_free(more[i]);
+            E->wa = E->sk = E->sv = E->up_k = E->up_v = E->dn_k = E->dn_v = E->dn_ctx = NULL;
+            fprintf(stderr, "[ergo] CUDA chain: the K/V caches did not fit on the card; attention stays on the host\n");
+        }
+    }
     fprintf(stderr, "[ergo] CUDA chain: steps of up to %d rows a layer at a time on the card, the host for the attention and "
                     "the routed experts (ERGO_CUDA_CHAIN=0: the per-matrix path)\n", R);
     return 1;
@@ -158,6 +206,85 @@ static void ecc_fail(const char *where) {
     exit(1);
 }
 
+/* The host's rows the card lacks, [g_kv_dev, m->pos), up into the card's caches (a sliding layer's: its window's);
+ * 0 when the host lacks them too */
+static int ecc_kv_up(Model *m) {
+    ErgoCc *E = &g_ecc;
+    Cfg *c = &m->c;
+    const int P = m->pos, kd = c->kv_heads * c->head_dim;
+    if (g_kv_dev >= P) return 1;
+    if (g_kv_host < P) return 0;
+    for (int li = 0; li < c->n_layers; li++) {
+        Layer *l = &m->L[li];
+        const int glob = c->global[li];
+        int from = g_kv_dev;
+        if (!glob && from < P - (c->window - 1)) from = P - (c->window - 1);
+        if (from < 0) from = 0;
+        for (int p0 = from; p0 < P; p0 += ECC_KV_CH) {
+            const int s = P - p0 < ECC_KV_CH ? P - p0 : ECC_KV_CH;
+            float *hk = (float *)cc_ptr(E->up_k), *hv = (float *)cc_ptr(E->up_v);
+            for (int t = 0; t < s; t++) {
+                const int p = p0 + t, slot = glob ? p : p % l->rows;
+                if (!glob && l->ring_pos[slot] != p) return 0;
+                memcpy(hk + (size_t)t * kd, l->K + (size_t)slot * kd, (size_t)kd * 4);
+                memcpy(hv + (size_t)t * kd, l->V + (size_t)slot * kd, (size_t)kd * 4);
+            }
+            CcErgoKv q = {s, c->kv_heads, c->head_dim, p0, glob ? E->kv_cap : E->ring, glob ? 0 : E->ring, 0};
+            if (!cc_begin() || !cc_copy(E->sk, 0, E->up_k, 0, (size_t)s * kd) || !cc_copy(E->sv, 0, E->up_v, 0, (size_t)s * kd) ||
+                !cc_ergo_kv(E->sk, E->sv, E->kc[li], E->vc[li], &q) || !cc_submit(1)) return 0;
+        }
+    }
+    g_kv_dev = P;
+    return 1;
+}
+/* The card's rows the host lacks, [g_kv_host, min(g_kv_dev, m->pos)), down into the host's cache (a sliding
+ * layer's: its window's, into the ring with their positions) */
+static void ecc_host_kv(Model *m) {
+    ErgoCc *E = &g_ecc;
+    if (!E->ok || !E->att) return;
+    Cfg *c = &m->c;
+    const int P = g_kv_dev < m->pos ? g_kv_dev : m->pos, kd = c->kv_heads * c->head_dim;
+    if (g_kv_host >= P) return;
+    for (int li = 0; li < c->n_layers; li++) {
+        Layer *l = &m->L[li];
+        const int glob = c->global[li];
+        int from = g_kv_host;
+        if (!glob && from < P - (c->window - 1)) from = P - (c->window - 1);
+        if (from < 0) from = 0;
+        for (int p0 = from; p0 < P; p0 += ECC_KV_CH) {
+            const int s = P - p0 < ECC_KV_CH ? P - p0 : ECC_KV_CH;
+            CcErgoKv q = {s, c->kv_heads, c->head_dim, p0, glob ? E->kv_cap : E->ring, glob ? 0 : E->ring, 1};
+            if (!cc_begin() || !cc_ergo_kv(E->sk, E->sv, E->kc[li], E->vc[li], &q) || !cc_copy(E->dn_k, 0, E->sk, 0, (size_t)s * kd) ||
+                !cc_copy(E->dn_v, 0, E->sv, 0, (size_t)s * kd) || !cc_submit(1)) ecc_fail("reading the K/V cache back");
+            const float *hk = (const float *)cc_ptr(E->dn_k), *hv = (const float *)cc_ptr(E->dn_v);
+            for (int t = 0; t < s; t++) {
+                const int p = p0 + t, slot = glob ? p : p % l->rows;
+                memcpy(l->K + (size_t)slot * kd, hk + (size_t)t * kd, (size_t)kd * 4);
+                memcpy(l->V + (size_t)slot * kd, hv + (size_t)t * kd, (size_t)kd * 4);
+                if (!glob) l->ring_pos[slot] = p;
+            }
+        }
+    }
+    g_kv_host = P;
+}
+/* layer li's attention on the card into ctx: the prologue (ergo_qkn), then cc_attn over a global layer's cache or
+ * cc_attn_wr over a sliding one's ring */
+static int ecc_attn(Model *m, int li, int n) {
+    ErgoCc *E = &g_ecc;
+    Cfg *c = &m->c;
+    const int glob = c->global[li], hd = c->head_dim, cap = glob ? E->kv_cap : E->ring;
+    CcErgoQkn q = {n, c->heads, c->kv_heads, hd, E->qkv, m->pos, cap, glob ? 0 : E->ring, !glob,
+                   li * 2 * hd, li * 2 * hd + hd, c->n_layers * 2 * hd, c->eps, glob ? c->qk_scale : 0.f};
+    if (!cc_ergo_qkn(E->qk, E->wa, E->kc[li], E->vc[li], &q)) return 0;
+    CcAttn a;
+    memset(&a, 0, sizeof a);
+    a.S = n; a.H = c->heads; a.KVH = c->kv_heads; a.hd = hd; a.pos_base = m->pos; a.cap = cap;
+    a.q_off = 0; a.q_row = E->qkv; a.q_seg = hd; a.o_off = 0; a.o_row = E->qd; a.scale = 1.0f / sqrtf((float)hd);
+    if (glob) return cc_attn(E->qk, E->kc[li], E->vc[li], E->ctx, NULL, NULL, &a);
+    CcAttnW aw = {a, c->window, 0, 0};
+    return cc_attn_wr(E->qk, E->kc[li], E->vc[li], E->ctx, NULL, NULL, &aw, E->ring);
+}
+
 /* One step of n rows at m->pos through the chain (forward's contract: logits NULL, [n, V] with all_rows,
  * else [V] for the last row); 0 when it does not take it. */
 static int ecc_forward(Model *m, const int *ids, int n, float *logits, int all_rows) {
@@ -166,6 +293,9 @@ static int ecc_forward(Model *m, const int *ids, int n, float *logits, int all_r
     Cfg *c = &m->c;
     const int H = c->hidden, L = c->n_layers, NE = c->n_experts, QKV = E->qkv, qd = E->qd;
     const size_t nH = (size_t)n * H;
+    /* attention on the card when the step's positions fit its caches and it holds the rows before them */
+    const int att = E->att && m->pos + n <= E->kv_cap && ecc_kv_up(m);
+    if (!att || E->chk) ecc_host_kv(m);   /* the host's attention (or the check's) reads its own cache */
     embed_rows(m, ids, n, E->r_h);
     memcpy(cc_ptr(E->up_x), E->r_h, nH * 4);
     for (int li = 0; li < L; li++) {
@@ -175,20 +305,45 @@ static int ecc_forward(Model *m, const int *ids, int n, float *logits, int all_r
         if (!cc_begin()) ecc_fail("a frame");
         int ok = li == 0 ? cc_copy(E->h, 0, E->up_x, 0, nH) : ecc_join(m, li - 1, n);
         ok = ok && ecc_norm(E->h, 0, ecc_w(li, EC_IN), E->xn, 0, n, H, c->eps) &&
-             cc_matmul((ColiCudaTensor *)l->qkv.gt, E->xn, 0, E->qk, 0, n) &&
-             cc_copy(E->dn_qkv, 0, E->qk, 0, (size_t)n * QKV);
-        if (!ok || !ecc_submit(1)) ecc_fail("q/k/v");
-        PROF(PF_QKV);
-        memcpy(E->qkv_h, cc_ptr(E->dn_qkv), (size_t)n * QKV * 4);
-        const double ta = now_s();
-        attention_core(m, li, E->qkv_h, n, m->pos, E->ctx_h);
-        m->t_attn += now_s() - ta;
-        _pt0 = g_prof_on ? now_s() : 0;
-        memcpy(cc_ptr(E->up_ctx), E->ctx_h, (size_t)n * qd * 4);
+             cc_matmul((ColiCudaTensor *)l->qkv.gt, E->xn, 0, E->qk, 0, n);
+        if (att) {   /* the attention on the card, in the same frame as o */
+            if (E->chk) ok = ok && cc_copy(E->dn_qkv, 0, E->qk, 0, (size_t)n * QKV);
+            ok = ok && ecc_attn(m, li, n);
+            if (!ok) ecc_fail("the attention");
+            if (E->chk) {   /* ERGO_CUDA_ATTN_CHECK: the host's attention on the same q/k/v, against the card's */
+                if (!cc_copy(E->dn_ctx, 0, E->ctx, 0, (size_t)n * qd) || !ecc_submit(1)) ecc_fail("the attention");
+                memcpy(E->qkv_h, cc_ptr(E->dn_qkv), (size_t)n * QKV * 4);
+                attention_core(m, li, E->qkv_h, n, m->pos, E->ctx_h);
+                const float *dv = (const float *)cc_ptr(E->dn_ctx);
+                double dmax = 0, vmax = 0;
+                for (size_t i = 0; i < (size_t)n * qd; i++) {
+                    const double dd = fabs((double)dv[i] - E->ctx_h[i]);
+                    if (dd > dmax) dmax = dd;
+                    if (fabs(E->ctx_h[i]) > vmax) vmax = fabs(E->ctx_h[i]);
+                }
+                const double rel = vmax > 0 ? dmax / vmax : 0;
+                if (rel > E->chk_max) E->chk_max = rel;
+                if (++E->chk_n % 2048 == 0 || rel > 1e-3)
+                    fprintf(stderr, "[ergo] attention check: %llu layer steps, the largest difference %.3g of the largest output "
+                                    "(this one: layer %d, %d rows at %d, %.3g)\n", E->chk_n, E->chk_max, li, n, m->pos, rel);
+                if (!cc_begin()) ecc_fail("a frame");
+            }
+            PROF(PF_QKV);
+        } else {
+            ok = ok && cc_copy(E->dn_qkv, 0, E->qk, 0, (size_t)n * QKV);
+            if (!ok || !ecc_submit(1)) ecc_fail("q/k/v");
+            PROF(PF_QKV);
+            memcpy(E->qkv_h, cc_ptr(E->dn_qkv), (size_t)n * QKV * 4);
+            const double ta = now_s();
+            attention_core(m, li, E->qkv_h, n, m->pos, E->ctx_h);
+            m->t_attn += now_s() - ta;
+            _pt0 = g_prof_on ? now_s() : 0;
+            memcpy(cc_ptr(E->up_ctx), E->ctx_h, (size_t)n * qd * 4);
+            if (!cc_begin()) ecc_fail("a frame");
+            ok = cc_copy(E->ctx, 0, E->up_ctx, 0, (size_t)n * qd);
+        }
         /* B(li): o, the attention's gate, the FFN norm, then the dense MLP or the router */
-        if (!cc_begin()) ecc_fail("a frame");
-        ok = cc_copy(E->ctx, 0, E->up_ctx, 0, (size_t)n * qd) &&
-             cc_matmul((ColiCudaTensor *)l->o.gt, E->ctx, 0, E->t, 0, n) &&
+        ok = ok && cc_matmul((ColiCudaTensor *)l->o.gt, E->ctx, 0, E->t, 0, n) &&
              ecc_gate_in(E->t, li, EC_PA, EC_GAB, EC_GAR, n, H, c->eps) &&
              ecc_norm(E->h, 0, ecc_w(li, EC_FFN), E->xn, 0, n, H, c->eps);
         if (!c->moe[li]) {
@@ -235,6 +390,13 @@ static int ecc_forward(Model *m, const int *ids, int n, float *logits, int all_r
     if (!ecc_submit(1)) ecc_fail("the head");
     if (logits) memcpy(logits, cc_ptr(E->dn_lo), (size_t)rows * c->vocab * 4);
     PROF(PF_HEAD);
+    if (att) {
+        g_kv_dev = m->pos + n;
+        if (E->chk && g_kv_host >= m->pos) g_kv_host = m->pos + n;   /* the check wrote the host's cache too */
+    } else {
+        g_kv_host = m->pos + n;
+        if (g_kv_dev > m->pos) g_kv_dev = m->pos;
+    }
     E->steps++;
     return 1;
 }

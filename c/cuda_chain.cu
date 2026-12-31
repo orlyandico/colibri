@@ -10352,7 +10352,66 @@ static int cc_qi_attn(CcBuf *qkvh, CcBuf *xh, int N, int L, int H) {
 }
 
 static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS | CC_INK2_MOE_ROWS_I4 | CC_MOE_CLAMP | CC_ROUTE_GIVEN; }
-static const ColiCudaChainOps g_cc_ops = {
+/* ---- Ergo's attention prologue and its K/V rows (cc_ergo_qkn, cc_ergo_kv; CcErgoQkn, CcErgoKv) ---- */
+__global__ static void __launch_bounds__(128) cc_ergo_qkn_k(float *__restrict__ qkv, const float *__restrict__ w, float *__restrict__ kc,
+                                                            float *__restrict__ vc, CcErgoQkn p) {
+    __shared__ float v[256];
+    __shared__ double red[128];
+    const int s = (int)blockIdx.x, hh = (int)blockIdx.y, tid = (int)threadIdx.x, hd = p.hd;
+    const int isq = hh < p.H, isk = !isq && hh < p.H + p.KVH;
+    const int kh = isq ? 0 : isk ? hh - p.H : hh - p.H - p.KVH;
+    float *x = qkv + (size_t)s * p.q_row + (isq ? (size_t)hh * hd : (size_t)p.H * hd + (size_t)(isk ? 0 : p.KVH) * hd + (size_t)kh * hd);
+    const int pos = p.pos_base + s, row = p.ring > 0 ? pos % p.ring : pos;
+    if (!isq && !isk) {   /* a value head: into the cache as it is */
+        float *vr = vc + ((size_t)kh * p.cap + row) * hd;
+        for (int d = tid; d < hd; d += 128) vr[d] = x[d];
+        return;
+    }
+    double ss = 0.0;
+    for (int d = tid; d < hd; d += 128) { const float a = x[d]; v[d] = a; ss += (double)a * a; }
+    red[tid] = ss;
+    __syncthreads();
+    for (int o = 64; o > 0; o >>= 1) { if (tid < o) red[tid] += red[tid + o]; __syncthreads(); }
+    const float r = (float)(1.0 / sqrt(red[0] / hd + (double)p.eps));
+    const float *nw = w + (isq ? p.qn_off : p.kn_off);
+    for (int d = tid; d < hd; d += 128) v[d] = nw[d] * (v[d] * r);
+    __syncthreads();
+    float *kr = isk ? kc + ((size_t)kh * p.cap + row) * hd : nullptr;
+    for (int i = tid; i < hd / 2; i += 128) {
+        float a = v[2 * i], b = v[2 * i + 1];
+        if (p.rope) {
+            const double ang = (double)pos * (double)w[p.if_off + i];
+            const float cs = (float)cos(ang), sn = (float)sin(ang);
+            const float a2 = a * cs - b * sn, b2 = b * cs + a * sn;
+            a = a2; b = b2;
+        } else if (p.scale > 0.f) { a *= p.scale; b *= p.scale; }
+        x[2 * i] = a; x[2 * i + 1] = b;
+        if (kr) { kr[2 * i] = a; kr[2 * i + 1] = b; }
+    }
+}
+__global__ static void __launch_bounds__(128) cc_ergo_kv_k(float *__restrict__ k, float *__restrict__ v, float *__restrict__ kc,
+                                                           float *__restrict__ vc, CcErgoKv p) {
+    const int s = (int)blockIdx.x, kh = (int)blockIdx.y, pos = p.pos_base + s, row = p.ring > 0 ? pos % p.ring : pos;
+    const size_t a = (size_t)s * p.KVH * p.hd + (size_t)kh * p.hd, ci = ((size_t)kh * p.cap + row) * p.hd;
+    for (int d = (int)threadIdx.x; d < p.hd; d += 128) {
+        if (p.dir == 0) { kc[ci + d] = k[a + d]; vc[ci + d] = v[a + d]; }
+        else { k[a + d] = kc[ci + d]; v[a + d] = vc[ci + d]; }
+    }
+}
+static int cc_ergo_qkn_(CcBuf *qkv, CcBuf *w, CcBuf *kc, CcBuf *vc, const CcErgoQkn *p) {
+    CcCtx *c = live();
+    if (!c || !qkv || !w || !kc || !vc || !p || p->S < 1 || p->hd < 2 || p->hd > 256 || (p->hd & 1)) return 0;
+    cc_ergo_qkn_k<<<dim3((unsigned)p->S, (unsigned)(p->H + 2 * p->KVH)), 128, 0, c->stream>>>(fpw(qkv), fp(w), fpw(kc), fpw(vc), *p);
+    return launched(c, "ergo qkn");
+}
+static int cc_ergo_kv_(CcBuf *k, CcBuf *v, CcBuf *kc, CcBuf *vc, const CcErgoKv *p) {
+    CcCtx *c = live();
+    if (!c || !k || !v || !kc || !vc || !p || p->S < 1 || p->KVH < 1) return 0;
+    cc_ergo_kv_k<<<dim3((unsigned)p->S, (unsigned)p->KVH), 128, 0, c->stream>>>(fpw(k), fpw(v), fpw(kc), fpw(vc), *p);
+    return launched(c, "ergo kv");
+}
+
+static ColiCudaChainOps g_cc_ops = {
     sizeof(ColiCudaChainOps),
     cc_init, cc_ready, cc_lost_, cc_shutdown, cc_device, cc_device_now,
     cc_buf, cc_free, cc_reserve, cc_ptr, cc_bytes,
@@ -10458,4 +10517,8 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_qi_attn,
     cc_device_named_,
 };
-extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
+extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) {
+    static int once;   /* the entries past the positional list's end, by name */
+    if (!once) { once = 1; g_cc_ops.ergo_qkn = cc_ergo_qkn_; g_cc_ops.ergo_kv = cc_ergo_kv_; }
+    return &g_cc_ops;
+}

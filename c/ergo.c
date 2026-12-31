@@ -1030,6 +1030,13 @@ static void kv_alloc(Model *m, int ctx) {
     kv_prefix_alloc(&m->kvp, ctx);
 }
 
+#ifdef COLI_CUDA
+/* With Ergo's attention on the card (ergo_cuchain.h): the K/V positions the card's caches hold, [0, g_kv_dev),
+ * and the host's, [0, g_kv_host). The host's cache is the one the rest of the engine reads. */
+static int g_kv_dev, g_kv_host;
+static void ecc_host_kv(Model *m);   /* the card's rows the host lacks, down (ergo_cuchain.h) */
+static inline void ecc_kv_wrote(void) { g_kv_dev = 0; g_kv_host = 1 << 30; }   /* the host's cache rewritten */
+#endif
 /* The state from nothing. n >= 0: only the rows positions [0, n) reach (a short request beside a
  * parked conversation, park.h): a query reads the rows of its own positions, a window's by the
  * position its slot holds, so the conversation's further rows wait untouched. */
@@ -1040,6 +1047,9 @@ static void model_reset_rows(Model *m, int n) {
     }
     m->pos = 0;
     kv_prefix_clear(&m->kvp);
+#ifdef COLI_CUDA
+    g_kv_dev = 0; g_kv_host = 0;
+#endif
 }
 
 /* sig(w) on the branch and sqrt(1 + sig(w)) * exp(-softplus(w) / 2) on the residual,
@@ -2330,6 +2340,9 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
         m->forwards++;
         return;
     }
+#ifdef COLI_CUDA
+    ecc_host_kv(m);   /* the host's attention reads its own cache: the card's newer rows first */
+#endif
     float *h = xmalloc((size_t)n * H * sizeof(float), "residual");
     float *xn = xmalloc((size_t)n * H * sizeof(float), "normed");
     float *tmp = xmalloc((size_t)n * H * sizeof(float), "block out");
@@ -2353,6 +2366,10 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
         PROF(PF_HEAD);
     }
     if (g_prof_on) { g_pt_fw += now_s() - tfw; g_pc_fw++; }
+#ifdef COLI_CUDA
+    g_kv_host = m->pos + n;                         /* the block's rows went to the host's cache alone */
+    if (g_kv_dev > m->pos) g_kv_dev = m->pos;
+#endif
     kv_prefix_record(&m->kvp, ids, m->pos, n);
     m->pos += n;
     m->forwards++;
@@ -2622,6 +2639,9 @@ static void pin_state_free(void *v) {
  * optimisation, never the reason a request fails */
 static PinState *pin_state_save(Model *m, PinState *st) {
     Cfg *c = &m->c;
+#ifdef COLI_CUDA
+    ecc_host_kv(m);
+#endif
     if (st && st->n_layers != c->n_layers) { pin_state_free(st); st = NULL; }
     if (!st) {
         st = calloc(1, sizeof(*st));
@@ -2650,6 +2670,9 @@ static PinState *pin_state_save(Model *m, PinState *st) {
 static int pin_state_load(Model *m, const PinState *st) {
     Cfg *c = &m->c;
     if (!st || st->n_layers != c->n_layers) return 0;
+#ifdef COLI_CUDA
+    ecc_kv_wrote();
+#endif
     for (int li = 0; li < c->n_layers; li++)
         if (st->rows[li] != (c->global[li] ? 0 : m->L[li].rows)) return 0;
     for (int li = 0; li < c->n_layers; li++) {
@@ -2804,6 +2827,9 @@ static ColiParkPart *ergo_park_parts(Model *m, int *n_out) {
 static int ergo_park(Model *m, int np, int max_tok) {
     int n = coli_park_rows_for(&g_ergo_park, &m->kvp, m->pos, np, max_tok, 16), k = 0;
     if (!n) return 0;
+#ifdef COLI_CUDA
+    ecc_host_kv(m);
+#endif
     ColiParkPart *p = ergo_park_parts(m, &k);
     int ok = p && coli_park_save(&g_ergo_park, &m->kvp, m->pos, p, k, n);
     free(p);
@@ -2815,6 +2841,9 @@ static void ergo_unpark(Model *m) {
     ColiParkPart *p = ergo_park_parts(m, &k);
     if (!(p && coli_park_restore(&g_ergo_park, &m->kvp, &m->pos, m->pos, 16, p, k))) coli_park_free(&g_ergo_park);
     free(p);
+#ifdef COLI_CUDA
+    ecc_kv_wrote();
+#endif
 }
 static void ergo_park_decide(Model *m, const int *ids, int np, int max_tok) {
     int d = coli_park_decide(&g_ergo_park, &m->kvp, ids, np, max_tok, 16);
@@ -2891,6 +2920,9 @@ static ErgoPsState *ergo_ps_state_save(Model *m, size_t *bytes) {
 }
 static void ergo_ps_save(Model *m, const int *ids, int P) {
     if (!ergo_ps_on() || P < g_ergo_ps.B || m->kvp.tainted || m->pos != P) return;
+#ifdef COLI_CUDA
+    ecc_host_kv(m);
+#endif
     ColiPsPart *parts = (ColiPsPart *)malloc((size_t)3 * m->c.n_layers * sizeof *parts + 1);
     if (!parts) return;
     const int np = ergo_ps_parts(m, parts);
@@ -2914,6 +2946,9 @@ static int ergo_ps_take(Model *m, const int *ids, int np, int held) {
     }
     coli_ps_load(&g_ergo_ps, &h, parts, nparts);
     free(parts);
+#ifdef COLI_CUDA
+    ecc_kv_wrote();
+#endif
     for (int li = 0; li < c->n_layers; li++) {
         Layer *l = &m->L[li];
         if (c->global[li] || !x->K[li]) continue;
